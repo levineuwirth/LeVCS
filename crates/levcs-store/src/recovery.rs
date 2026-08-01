@@ -3237,6 +3237,11 @@ mod production_session_tests {
 
     #[test]
     fn one_session_holds_lock_continuously_across_all_shards() {
+        // `initialize_root` and `recover_shard` are funnel traffic, and the
+        // fault registry this binary shares is matched by kind: `engine.rs`'s
+        // `Fault::DirSyncEio` arming lands in whichever `fsync_dir` runs next,
+        // which is as easily one of these as the one it was armed for.
+        let _serial = crate::sys::serial();
         let dir = tempfile::tempdir().expect("tempdir");
         let counters = DurabilityCounters::default();
         segment::initialize_root(&RootLayout::new(dir.path()), 2, [7u8; 16], 1, &counters)
@@ -3270,6 +3275,7 @@ mod production_session_tests {
 
     #[test]
     fn committed_staged_projection_is_indexed_pinned_and_notified_before_readiness() {
+        let _serial = crate::sys::serial();
         let dir = tempfile::tempdir().expect("tempdir");
         let root_uuid = [7u8; 16];
         let counters = Arc::new(DurabilityCounters::default());

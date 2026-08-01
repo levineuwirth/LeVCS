@@ -156,6 +156,42 @@ mod fault_state {
 #[cfg(feature = "failpoints")]
 pub use fault_state::{arm, disarm, serial, FaultSerial};
 
+/// The token's shape without `failpoints`, so one line binds it in both builds.
+///
+/// There is no registry to guard here — [`take_fault_if`] is `None` — so this
+/// is a zero-sized value and [`serial`] compiles to nothing. It exists because
+/// of *why* six modules never adopted the guard: `sys` published `serial` only
+/// under `failpoints`, so from `checkpoint.rs` or `staging.rs` there was no
+/// one-line way to take it, and each caller that wanted one grew its own
+/// `cfg`-ed shim instead — `engine.rs` a `WriterSerial = ()`, `frame_golden.rs`
+/// a `fn serial() {}`. Three private copies of one mechanism is how a fourth
+/// module concludes there is nothing to take.
+///
+/// A test source must therefore read identically in both configurations: the
+/// binding a developer writes under default features has to be the binding
+/// that takes the real lock under `failpoints`, or the default build teaches
+/// them a habit the failpoint build needs and does not get. That is also why
+/// this is a named unit struct rather than `()` — `&FaultSerial` is a helper
+/// parameter in both builds, and `&()` reads as a placeholder nobody has to
+/// supply a real value for.
+///
+/// `#[cfg(test)]` because this serves the crate's own test binary. Integration
+/// tests under `tests/` link the library and do not see it; `crash_matrix.rs`
+/// is `failpoints`-only and takes the real token, and `frame_golden.rs` keeps
+/// its own shim because it compiles in both configurations from outside.
+#[cfg(all(test, not(feature = "failpoints")))]
+mod fault_state {
+    /// A guard over nothing, with the name and the lifetime of the real one.
+    pub struct FaultSerial;
+
+    pub fn serial() -> FaultSerial {
+        FaultSerial
+    }
+}
+
+#[cfg(all(test, not(feature = "failpoints")))]
+pub use fault_state::{serial, FaultSerial};
+
 #[cfg(feature = "failpoints")]
 #[inline]
 fn take_fault_if(matches: impl Fn(&Fault) -> bool) -> Option<Fault> {
@@ -786,6 +822,7 @@ mod tests {
 
     #[test]
     fn write_vectored_all_counts_bytes_and_verifies_position() {
+        let _serial = serial();
         let (_dir, path) = temp();
         let mut file = File::options()
             .create(true)
@@ -808,6 +845,13 @@ mod tests {
 
     #[test]
     fn one_fence_per_group_is_observable() {
+        // The funnel's own tests are funnel traffic, and this one is the
+        // consumer that made the hazard concrete: seven `fdatasync` calls, each
+        // `.expect`ed, in the same binary as `engine.rs`'s `Fault::FenceEio`
+        // arming. A fault is matched by kind and not by who armed it, so
+        // without this the arming test's fault lands here and this test panics
+        // with `injected EIO during fdatasync` over code it is not testing.
+        let _serial = serial();
         let (_dir, path) = temp();
         let file = File::options()
             .create(true)
@@ -825,6 +869,7 @@ mod tests {
 
     #[test]
     fn preallocated_region_reads_back_as_zeros() {
+        let _serial = serial();
         let (_dir, path) = temp();
         let file = File::options()
             .create(true)

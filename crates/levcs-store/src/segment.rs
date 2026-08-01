@@ -1612,7 +1612,18 @@ mod path_redirection_tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn counters() -> DurabilityCounters {
+    /// Counters, and the token that makes owning them safe.
+    ///
+    /// Same shape and same reason as `checkpoint.rs`'s: counters are what
+    /// `write_fenced` and `initialize_root` need, so every test here that
+    /// reaches the funnel comes through this function, and the `&FaultSerial`
+    /// makes holding the guard the price of admission rather than a habit.
+    ///
+    /// The exposure is concrete. `initialize_root` fences directories and
+    /// `write_fenced` fences a file; `engine.rs` arms `Fault::DirSyncEio` and
+    /// `Fault::FenceEio` in this same binary; the registry matches a fault by
+    /// kind and not by who armed it.
+    fn counters(_serial: &crate::sys::FaultSerial) -> DurabilityCounters {
         DurabilityCounters::default()
     }
 
@@ -1684,6 +1695,7 @@ mod path_redirection_tests {
     /// A live link at a temporary name must not reach its target at all.
     #[test]
     fn a_linked_temporary_name_cannot_alter_the_file_it_points_at() {
+        let serial = crate::sys::serial();
         let outside = tempfile::tempdir().expect("tempdir");
         let victim = outside.path().join("ledger");
         std::fs::write(&victim, b"balances\n").expect("the file outside the root");
@@ -1691,7 +1703,7 @@ mod path_redirection_tests {
         let tmp = root.path().join("FORMAT.tmp");
         symlink(&victim, &tmp).expect("plant the link");
 
-        let outcome = write_fenced(&tmp, b"a store metadata marker", &counters());
+        let outcome = write_fenced(&tmp, b"a store metadata marker", &counters(&serial));
 
         // The damage first, so a regression reports what was destroyed rather
         // than which error type came back.
@@ -1715,13 +1727,14 @@ mod path_redirection_tests {
     /// The dangling form, which creates rather than destroys.
     #[test]
     fn a_dangling_link_at_a_temporary_name_creates_nothing() {
+        let serial = crate::sys::serial();
         let outside = tempfile::tempdir().expect("tempdir");
         let absent = outside.path().join("not-there");
         let root = tempfile::tempdir().expect("temp root");
         let tmp = root.path().join("FORMAT.tmp");
         symlink(&absent, &tmp).expect("plant the link");
 
-        let outcome = write_fenced(&tmp, b"a store metadata marker", &counters());
+        let outcome = write_fenced(&tmp, b"a store metadata marker", &counters(&serial));
 
         assert!(
             !absent.exists(),
@@ -1736,6 +1749,7 @@ mod path_redirection_tests {
     /// Every non-regular occupant, and the one occupant that is legitimate.
     #[test]
     fn a_non_regular_temporary_name_is_refused_and_a_regular_one_is_retried() {
+        let serial = crate::sys::serial();
         let mut wrong = Vec::new();
         for (label, occupy) in [
             (
@@ -1780,7 +1794,8 @@ mod path_redirection_tests {
             b"residue from an interrupted attempt, longer than what follows",
         )
         .expect("stale residue");
-        write_fenced(&tmp, b"the retry", &counters()).expect("an existing regular temp is retried");
+        write_fenced(&tmp, b"the retry", &counters(&serial))
+            .expect("an existing regular temp is retried");
         assert_eq!(
             std::fs::read(&tmp).expect("read the temp"),
             b"the retry",
@@ -1801,9 +1816,10 @@ mod path_redirection_tests {
     /// implementation that had simply broken `read_format`.
     #[test]
     fn a_linked_format_marker_is_never_read_even_when_it_is_valid() {
+        let serial = crate::sys::serial();
         let donor = tempfile::tempdir().expect("temp root");
         let donor_layout = RootLayout::new(donor.path());
-        initialize_root(&donor_layout, 1, [0x5A; 16], 1, &counters()).expect("a real root");
+        initialize_root(&donor_layout, 1, [0x5A; 16], 1, &counters(&serial)).expect("a real root");
         let valid = std::fs::read(donor_layout.format_path()).expect("real FORMAT bytes");
 
         let outside = tempfile::tempdir().expect("tempdir");
@@ -1834,6 +1850,11 @@ mod path_redirection_tests {
     /// The other two answers, which are not refusals and must not become ones.
     #[test]
     fn an_absent_format_is_not_found_and_a_corrupt_one_still_fails_to_decode() {
+        // No counters to thread the token through, but the second half reads a
+        // real `FORMAT` through `sys::pread_exact`, which is a fault-taking
+        // site (`Fault::ReadEio`). Nothing arms a read fault in this binary
+        // today; the binding is what keeps that from being load-bearing.
+        let _serial = crate::sys::serial();
         let root = tempfile::tempdir().expect("temp root");
         let layout = RootLayout::new(root.path());
         match read_format(&layout) {
@@ -1882,6 +1903,7 @@ mod path_redirection_tests {
     /// store's tree at the far end of it.
     #[test]
     fn a_linked_directory_name_creates_nothing_outside_the_root() {
+        let serial = crate::sys::serial();
         for position in ["shards", "shards/00/segments"] {
             let outside = tempfile::tempdir().expect("tempdir");
             let elsewhere = outside.path().join("elsewhere");
@@ -1895,7 +1917,7 @@ mod path_redirection_tests {
             }
             symlink(&elsewhere, &planted).expect("plant the link");
 
-            let outcome = initialize_root(&layout, 2, [0x11; 16], 1, &counters());
+            let outcome = initialize_root(&layout, 2, [0x11; 16], 1, &counters(&serial));
 
             // The damage first: a regression here is the tree being built
             // somewhere it must never be, not the error type.
@@ -1927,6 +1949,7 @@ mod path_redirection_tests {
     /// that the second shard was never begun.
     #[test]
     fn a_refusal_does_not_extend_the_tree_it_refused() {
+        let serial = crate::sys::serial();
         let outside = tempfile::tempdir().expect("tempdir");
         let elsewhere = outside.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).expect("a directory outside the root");
@@ -1940,7 +1963,7 @@ mod path_redirection_tests {
         symlink(&elsewhere, layout.shard(0).segments()).expect("plant the link");
 
         let before = tree_image(root.path());
-        match initialize_root(&layout, 2, [0x22; 16], 1, &counters()) {
+        match initialize_root(&layout, 2, [0x22; 16], 1, &counters(&serial)) {
             Err(StoreError::UnrecognizedLayout(_)) => {}
             other => panic!("expected UnrecognizedLayout, got {other:?}"),
         }
@@ -1966,11 +1989,12 @@ mod path_redirection_tests {
     /// an interrupted initialization requires.
     #[test]
     fn a_non_directory_occupant_is_refused_and_a_real_partial_tree_is_adopted() {
+        let serial = crate::sys::serial();
         let root = tempfile::tempdir().expect("temp root");
         let layout = RootLayout::new(root.path());
         std::fs::create_dir_all(&layout.root).expect("root");
         std::fs::write(layout.shards_dir(), b"not a directory\n").expect("occupy shards");
-        match initialize_root(&layout, 1, [0x33; 16], 1, &counters()) {
+        match initialize_root(&layout, 1, [0x33; 16], 1, &counters(&serial)) {
             Err(StoreError::UnrecognizedLayout(_)) => {}
             other => panic!("expected UnrecognizedLayout for a file at shards/, got {other:?}"),
         }
@@ -1979,7 +2003,7 @@ mod path_redirection_tests {
         let layout = RootLayout::new(resumable.path());
         std::fs::create_dir_all(layout.shard(0).active()).expect("a partial tree");
         std::fs::create_dir_all(layout.staging_dir()).expect("staging");
-        let marker = initialize_root(&layout, 1, [0x44; 16], 1, &counters())
+        let marker = initialize_root(&layout, 1, [0x44; 16], 1, &counters(&serial))
             .expect("an existing partial tree is adopted, not refused");
         assert_eq!(marker.shard_count, 1);
         assert!(layout.shard(0).manifests().is_dir());

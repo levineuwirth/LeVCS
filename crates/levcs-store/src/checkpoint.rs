@@ -1484,14 +1484,29 @@ mod tests {
 
     // -- installation and selection ----------------------------------------
 
-    fn counters() -> DurabilityCounters {
+    /// Counters, and the token that makes owning them safe.
+    ///
+    /// The `&FaultSerial` is the point of the parameter, not the counters. A
+    /// `DurabilityCounters` is what `install` and `prune` need, so every test
+    /// below that reaches the funnel comes through here — and the fault
+    /// registry is a process-global slot matched by *kind*, so `install`'s
+    /// `fsync_dir` will consume a `Fault::DirSyncEio` another test armed and
+    /// panic on the `.expect`. That is not hypothetical: `engine.rs` arms
+    /// exactly that fault in this binary, and the two collided.
+    ///
+    /// Taking the token in each test body would fix it once. Requiring it here
+    /// fixes it for the tests that do not exist yet: a new `install` test
+    /// cannot get counters without one, so the omission is a compile error
+    /// instead of the next intermittent failure.
+    fn counters(_serial: &crate::sys::FaultSerial) -> DurabilityCounters {
         DurabilityCounters::default()
     }
 
     #[test]
     fn install_is_durable_and_never_overwrites_a_generation() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         let checkpoint = sample();
         let path = install(dir.path(), &checkpoint, &c).expect("install");
         assert_eq!(path.file_name().expect("name"), "4242.checkpoint");
@@ -1520,7 +1535,8 @@ mod tests {
     #[test]
     fn the_newest_valid_generation_wins() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         for sequence in [10u64, 20, 30] {
             let mut checkpoint = sample();
             checkpoint.shard_committed_sequence = sequence;
@@ -1542,7 +1558,8 @@ mod tests {
     #[test]
     fn one_corrupt_generation_falls_back_to_the_next() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         for sequence in [10u64, 20] {
             let mut checkpoint = sample();
             checkpoint.shard_committed_sequence = sequence;
@@ -1570,7 +1587,8 @@ mod tests {
     #[test]
     fn all_generations_corrupt_enters_offline_rebuild_rather_than_replaying_from_zero() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         for sequence in [10u64, 20] {
             let mut checkpoint = sample();
             checkpoint.shard_committed_sequence = sequence;
@@ -1597,7 +1615,8 @@ mod tests {
     #[test]
     fn a_foreign_root_generation_is_rejected_with_its_own_variant() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         let mut foreign = sample();
         foreign.root_uuid = [0xEE; 16];
         install(dir.path(), &foreign, &c).expect("install");
@@ -1613,7 +1632,8 @@ mod tests {
     #[test]
     fn the_candidate_scan_is_bounded() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         // Twenty corrupt newer generations above one good one. With a
         // candidate cap of four, the good generation must NOT be reached:
         // plan §5.3 asks for a bounded attempt, not a linear hunt.
@@ -1647,7 +1667,8 @@ mod tests {
     #[test]
     fn pruning_never_drops_below_the_retention_floor() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         for sequence in 1..=6u64 {
             let mut checkpoint = sample();
             checkpoint.shard_committed_sequence = sequence;
@@ -1671,7 +1692,8 @@ mod tests {
     #[test]
     fn unrelated_files_are_not_candidates() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = counters();
+        let serial = crate::sys::serial();
+        let c = counters(&serial);
         install(dir.path(), &sample(), &c).expect("install");
         std::fs::write(dir.path().join("notes.txt"), b"hello").expect("write");
         std::fs::write(dir.path().join("abc.checkpoint"), b"garbage").expect("write");

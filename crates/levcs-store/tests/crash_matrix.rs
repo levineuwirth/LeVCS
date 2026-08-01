@@ -39,7 +39,6 @@ mod support;
 
 use levcs_protocol::oracle::{RecoveredTailFact, RecoveryOutcome};
 use levcs_store::failpoints::{Failpoint, Wave};
-use levcs_store::options::StoreOptions;
 use levcs_store::types::StoreError;
 use levcs_store::StoreEngine;
 
@@ -1555,3 +1554,424 @@ fn during_root_cas_retry_drives_through_a_genuinely_lost_committed_root_cas() {
 /// test passed.
 #[cfg(feature = "store-privileged")]
 const CONTENTION_BUDGET_SECONDS: u64 = 120;
+
+// ---------------------------------------------------------------------------
+// The randomized SIGKILL cycles, on the production submit path
+// ---------------------------------------------------------------------------
+//
+// `scripts/verify-store-recovery.sh` used to kill a writer that was appending
+// and fencing a frame. That is one step of a publication, and not the step
+// where the status root, the sequencer, the acknowledgment, and the checkpoint
+// install are at risk, so the figures it reported — `recovery_failures`,
+// `acknowledged_loss`, `torn_transactions`, `repeated_adoptions` — meant what
+// Wave A meant by them over the seam Wave A had. The cycles now drive
+// `StoreEngine::submit` in the child.
+//
+// Three things have to be true for that move to be worth anything, and each
+// gets a test below rather than a sentence:
+//
+//   1. a kill can actually land between a durable fence and its response, and
+//      the harness can say so *from the recovered store* rather than from a
+//      clock;
+//   2. `acknowledged_loss` moves when an acknowledgment the store cannot honour
+//      exists — a counter that reads zero whether or not the property holds is
+//      worse than no counter, because it reads as coverage;
+//   3. `repeated_adoptions` moves when one durable sequence answers for two
+//      acknowledged operations, and does not masquerade as a torn group.
+//
+// Tests 2 and 3 build their failure out of the acknowledgment oracle, which is
+// the half of the system a harness is entitled to perturb: the store is left
+// exactly as it was, and what changes is what was promised.
+
+/// Transactions per submitter in the bounded soaks below.
+#[cfg(feature = "store-privileged")]
+const SUBMIT_SOAK_TRANSACTIONS: u64 = 4;
+
+/// Repositories, and therefore concurrent submitters, in the bounded soaks.
+#[cfg(feature = "store-privileged")]
+const SUBMIT_SOAK_SUBMITTERS: u64 = 2;
+
+/// Run a bounded submit-path soak to completion and return `(root, ack, trace)`.
+#[cfg(feature = "store-privileged")]
+fn run_submit_soak(
+    directory: &std::path::Path,
+    seed: u64,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let root = directory.join("root");
+    let ack = directory.join("ack.journal");
+    let trace = directory.join("trace");
+    let output = std::process::Command::new(harness::DRIVER)
+        .arg("soak")
+        .arg("--root")
+        .arg(&root)
+        .args(["--shard", "0", "--shard-count", "1", "--seed"])
+        .arg(seed.to_string())
+        .args(["--group-len", "8", "--submitters"])
+        .arg(SUBMIT_SOAK_SUBMITTERS.to_string())
+        .arg("--max-groups")
+        .arg(SUBMIT_SOAK_TRANSACTIONS.to_string())
+        .arg("--ack-journal")
+        .arg(&ack)
+        .arg("--trace")
+        .arg(&trace)
+        .args(["--path", "submit"])
+        .output()
+        .expect("spawning the submit-path soak");
+    assert!(
+        output.status.success(),
+        "the bounded soak must run to completion; a soak that refused is not an \
+         image any of these tests may reason about.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (root, ack, trace)
+}
+
+/// Reconcile a submit-path image, returning its fields, its exit code, and the
+/// whole of its output for a failure message.
+#[cfg(feature = "store-privileged")]
+fn run_submit_reconcile(
+    root: &std::path::Path,
+    ack: &std::path::Path,
+    trace: &std::path::Path,
+    seed: u64,
+    submitters: u64,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Option<i32>,
+    String,
+) {
+    let output = std::process::Command::new(harness::DRIVER)
+        .arg("reconcile")
+        .arg("--root")
+        .arg(root)
+        .args(["--shard", "0", "--shard-count", "1", "--seed"])
+        .arg(seed.to_string())
+        .args(["--group-len", "8", "--submitters"])
+        .arg(submitters.to_string())
+        .arg("--ack-journal")
+        .arg(ack)
+        .arg("--trace")
+        .arg(trace)
+        .args(["--path", "submit"])
+        .output()
+        .expect("spawning the submit-path reconcile");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut keys = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            keys.insert(key.to_string(), value.to_string());
+        }
+    }
+    let detail = format!(
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (keys, output.status.code(), detail)
+}
+
+/// A clean submit-path cycle reconciles every acknowledgment through the
+/// production status read.
+///
+/// The baseline the two negative controls below are measured against. Without
+/// it a control that "fails as expected" could be failing for any reason at
+/// all, including the reconcile never having worked on this image.
+#[cfg(feature = "store-privileged")]
+#[test]
+fn a_submit_path_cycle_accounts_for_every_acknowledgment_through_the_status_read() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (root, ack, trace) = run_submit_soak(directory.path(), 0x50A4);
+    let (keys, code, detail) =
+        run_submit_reconcile(&root, &ack, &trace, 0x50A4, SUBMIT_SOAK_SUBMITTERS);
+
+    assert_eq!(code, Some(0), "a clean cycle must reconcile.\n{detail}");
+    assert_eq!(
+        keys.get("reconcile_path").map(String::as_str),
+        Some("submit"),
+        "the classifier must say which seam it read, or its figures can be \
+         quoted as the other one's.\n{detail}"
+    );
+    assert_eq!(
+        keys.get("submit_reconciled").map(String::as_str),
+        Some("true"),
+        "the store was opened and the repositories created, so this cycle is \
+         evidence rather than a skipped one.\n{detail}"
+    );
+    let expected = (SUBMIT_SOAK_TRANSACTIONS * SUBMIT_SOAK_SUBMITTERS).to_string();
+    assert_eq!(
+        keys.get("ack_records").map(String::as_str),
+        Some(expected.as_str()),
+        "every submitted transaction was acknowledged before the soak ended.\n{detail}"
+    );
+    assert_eq!(
+        keys.get("adopted_count").map(String::as_str),
+        Some(expected.as_str()),
+        "and every acknowledgment must read back Committed from a store that was \
+         closed and recovered.\n{detail}"
+    );
+    for (key, value) in [
+        ("acknowledged_loss", "0"),
+        ("torn_transactions", "0"),
+        ("adopted_duplicates", "0"),
+        ("adopted_regressions", "0"),
+        ("sequence_reassignments", "0"),
+    ] {
+        assert_eq!(
+            keys.get(key).map(String::as_str),
+            Some(value),
+            "{key} must be {value} on a cycle nothing interrupted.\n{detail}"
+        );
+    }
+}
+
+/// An acknowledgment the recovered store cannot honour is counted as a loss.
+///
+/// The negative control for `acknowledged_loss`. One extra record is appended
+/// to the oracle for an operation that was never submitted, carrying the next
+/// sequence so the promise record stays a contiguous run and the only thing
+/// wrong is that the store does not hold it. Before this test existed,
+/// `acknowledged_loss=0` was a number no test in the repository had ever seen
+/// move.
+#[cfg(feature = "store-privileged")]
+#[test]
+fn an_acknowledgment_the_store_never_committed_is_counted_as_loss() {
+    use levcs_protocol::oracle::{AckRecord, ExternalAckJournal};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (root, ack, trace) = run_submit_soak(directory.path(), 0x105);
+
+    // Submitter 0's journal, recovered so the forgery extends the real promise
+    // record rather than inventing one beside it.
+    let path = std::path::PathBuf::from(format!("{}.0", ack.display()));
+    let records = ExternalAckJournal::recover(&path).expect("recovering submitter 0's oracle");
+    let last = records
+        .last()
+        .expect("the bounded soak acknowledged something");
+    let forged = AckRecord {
+        repo_id: last.repo_id,
+        operation_id: [0xf0; 16],
+        operation_digest: levcs_core::ObjectId([0xf1; 32]),
+        receipt_digest: levcs_core::ObjectId([0xf2; 32]),
+        repo_sequence: last.repo_sequence + 1,
+        blob_ids: vec![levcs_core::ObjectId([0xf3; 32])],
+        tree_ids: vec![levcs_core::ObjectId([0xf4; 32])],
+        commit_ids: vec![levcs_core::ObjectId([0xf5; 32])],
+    };
+    ExternalAckJournal::open(&path)
+        .expect("reopening submitter 0's oracle")
+        .append_durable(&forged)
+        .expect("appending the unhonourable acknowledgment");
+
+    let (keys, code, detail) =
+        run_submit_reconcile(&root, &ack, &trace, 0x105, SUBMIT_SOAK_SUBMITTERS);
+    assert_eq!(
+        keys.get("acknowledged_loss").map(String::as_str),
+        Some("1"),
+        "an operation the store does not hold must move acknowledged_loss; a \
+         counter that stays at zero here is not measuring the property.\n{detail}"
+    );
+    assert_eq!(
+        code,
+        Some(65),
+        "and per scope 3.8 the run is refused rather than reported as a \
+         statistic.\n{detail}"
+    );
+    assert!(
+        keys.get("lost_sequences")
+            .is_some_and(|value| value.contains("f0f0")),
+        "the refusal must name what was lost, or it cannot be reproduced.\n{detail}"
+    );
+}
+
+/// One durable sequence answering for two acknowledged operations is a repeat,
+/// and is not reported as a torn group.
+///
+/// The negative control for `repeated_adoptions`. An operation the store
+/// already committed is acknowledged a second time under the next sequence, so
+/// the promise record stays contiguous while the store answers the same durable
+/// `repo_sequence` for two entries in it. That is the shape a replayed adoption
+/// leaves behind — one sequence counted twice — and the assertion is as much
+/// about `torn_transactions` staying at zero as about the repeat being counted:
+/// folding the two together is how a segment counted alongside the journal that
+/// supersedes it gets reported as a torn group and misdiagnosed.
+#[cfg(feature = "store-privileged")]
+#[test]
+fn one_sequence_answering_for_two_acknowledgments_is_a_repeat_not_a_tear() {
+    use levcs_protocol::oracle::{AckRecord, ExternalAckJournal};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (root, ack, trace) = run_submit_soak(directory.path(), 0x2EA7);
+
+    let path = std::path::PathBuf::from(format!("{}.0", ack.display()));
+    let records = ExternalAckJournal::recover(&path).expect("recovering submitter 0's oracle");
+    let first = records
+        .first()
+        .expect("the bounded soak acknowledged something");
+    let last = records
+        .last()
+        .expect("the bounded soak acknowledged something");
+    let replayed = AckRecord {
+        repo_id: first.repo_id,
+        operation_id: first.operation_id,
+        operation_digest: first.operation_digest,
+        receipt_digest: first.receipt_digest,
+        repo_sequence: last.repo_sequence + 1,
+        blob_ids: vec![levcs_core::ObjectId([0xd3; 32])],
+        tree_ids: vec![levcs_core::ObjectId([0xd4; 32])],
+        commit_ids: vec![levcs_core::ObjectId([0xd5; 32])],
+    };
+    ExternalAckJournal::open(&path)
+        .expect("reopening submitter 0's oracle")
+        .append_durable(&replayed)
+        .expect("appending the replayed acknowledgment");
+
+    let (keys, code, detail) =
+        run_submit_reconcile(&root, &ack, &trace, 0x2EA7, SUBMIT_SOAK_SUBMITTERS);
+    let count = |key: &str| -> u64 {
+        keys.get(key)
+            .unwrap_or_else(|| panic!("{key} is reported.\n{detail}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("{key} is a count: {e}.\n{detail}"))
+    };
+    assert_eq!(
+        count("adopted_duplicates") + count("adopted_regressions"),
+        1,
+        "the same durable sequence answering for two acknowledged operations must \
+         be counted as a repeated adoption.\n{detail}"
+    );
+    assert_eq!(
+        keys.get("torn_transactions").map(String::as_str),
+        Some("0"),
+        "and must not be folded into torn_transactions, which names a group \
+         neither wholly present nor wholly absent — a different finding with a \
+         different cause.\n{detail}"
+    );
+    assert_eq!(
+        keys.get("sequence_reassignments").map(String::as_str),
+        Some("1"),
+        "the acknowledgment named a sequence the store does not agree with, and \
+         that is its own reported fact.\n{detail}"
+    );
+    assert_eq!(
+        code,
+        Some(65),
+        "a repeat is a refusal, not a statistic.\n{detail}"
+    );
+}
+
+/// A `SIGKILL` can land between a durable fence and the response that would
+/// have reported it, and the harness says so from the recovered store.
+///
+/// This is the assertion the whole re-point exists to make available, and it is
+/// the one that stops `acknowledged_loss=0` from being a statement about the
+/// append path wearing the exit criterion's name.
+///
+/// It is a bounded search rather than a single kill because the kill instant is
+/// random by construction: a submitter is inside `submit` for a fraction of
+/// each iteration, so one cycle samples the window with probability well under
+/// one. Measured on the development host, a cycle reaches it about two times in
+/// three, which puts the false-failure rate of an eight-cycle search below one
+/// in a thousand. What is *not* tolerated is a search that ends without ever
+/// reaching the window: that would mean the randomized cycles cannot exercise
+/// the publication path at all.
+///
+/// # It runs under `CARGO_TARGET_TMPDIR`, and that is not a detail
+///
+/// Every other test in this file uses `tempfile::tempdir()`, which on this
+/// host is `/tmp` and `/tmp` is `tmpfs`. This test was written that way first
+/// and failed eight attempts out of eight, for a reason worth writing down: on
+/// `tmpfs` a durability fence costs nothing, so the interval between the fence
+/// returning and the receipt reaching the caller collapses to almost no time at
+/// all, while the group-forming wait that precedes it does not. Submitters then
+/// rendezvous in lockstep and a randomly timed kill lands on the wait with
+/// overwhelming probability. `scripts/verify-store-recovery.sh` refuses
+/// `tmpfs`, `ramfs`, and `overlayfs` outright for the same reason, and this
+/// test is subject to the same rule: it must run where a fence is a real cost,
+/// or it is measuring the page cache. `CARGO_TARGET_TMPDIR` is under `target/`
+/// and therefore on the filesystem the repository lives on.
+#[cfg(feature = "store-privileged")]
+#[test]
+fn a_kill_between_the_fence_and_the_response_is_reachable_and_observed() {
+    const KILL_ATTEMPTS: u64 = 8;
+    const KILL_SUBMITTERS: u64 = 4;
+
+    let mut reached = 0u64;
+    let mut sites = Vec::new();
+    for attempt in 0..KILL_ATTEMPTS {
+        let directory = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("kill-window-{attempt}"));
+        std::fs::remove_dir_all(&directory).ok();
+        std::fs::create_dir_all(&directory).expect("a working directory on the build filesystem");
+        let root = directory.join("root");
+        let ack = directory.join("ack.journal");
+        let trace = directory.join("trace");
+        let seed = 0x5169 + attempt;
+
+        let mut child = std::process::Command::new(harness::DRIVER)
+            .arg("soak")
+            .arg("--root")
+            .arg(&root)
+            .args(["--shard", "0", "--shard-count", "1", "--seed"])
+            .arg(seed.to_string())
+            .args(["--group-len", "8", "--path", "submit", "--submitters"])
+            .arg(KILL_SUBMITTERS.to_string())
+            .arg("--ack-journal")
+            .arg(&ack)
+            .arg("--trace")
+            .arg(&trace)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawning the submit-path soak");
+        std::thread::sleep(std::time::Duration::from_millis(300 + 40 * attempt));
+        // `Child::kill` is `SIGKILL`: no handler, no unwind, no destructor, no
+        // flushed buffer. The closest an unprivileged harness gets to power
+        // loss; plan §10 owns the rest.
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let (keys, code, detail) = run_submit_reconcile(&root, &ack, &trace, seed, KILL_SUBMITTERS);
+        assert_eq!(
+            code,
+            Some(0),
+            "production recovery must open every crash image and reconcile every \
+             acknowledgment in it.\n{detail}"
+        );
+        assert_eq!(
+            keys.get("acknowledged_loss").map(String::as_str),
+            Some("0"),
+            "a SIGKILL inside a publication may not cost an acknowledgment.\n{detail}"
+        );
+
+        if keys.get("submit_reconciled").map(String::as_str) == Some("false") {
+            // The kill landed inside root creation. Nothing was promised, so
+            // this attempt is not evidence either way.
+            continue;
+        }
+        sites.push(
+            keys.get("kill_sites")
+                .cloned()
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        reached += keys
+            .get("killed_inside_publication")
+            .unwrap_or_else(|| panic!("killed_inside_publication is reported.\n{detail}"))
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("killed_inside_publication is a count: {e}.\n{detail}"));
+        std::fs::remove_dir_all(&directory).ok();
+        if reached > 0 {
+            break;
+        }
+    }
+
+    assert!(
+        reached > 0,
+        "{KILL_ATTEMPTS} randomized kills never landed between a durable fence \
+         and its response, so the publication window was never sampled. If every \
+         site below reads inside_submit at one shared ordinal, the submitters \
+         were rendezvousing on a fence that costs nothing and CARGO_TARGET_TMPDIR \
+         is on tmpfs or ramfs — see this test's note. Observed kill sites:\n{}",
+        sites.join("\n")
+    );
+    eprintln!("crash_matrix: killed inside a publication {reached} time(s)");
+}

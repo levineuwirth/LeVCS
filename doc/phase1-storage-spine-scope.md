@@ -1655,6 +1655,32 @@ criteria.
 
 **B1 must not** touch the crash harness (B4), staging (B3), or any frozen Wave A file.
 
+#### Deliverable 8 ruling: lifecycle does not gate reads — contract review 2026-07-31-F
+
+Recorded here rather than only in `engine.rs`, because "which repositories a reader can see" is a
+scope question that a source comment cannot settle, and because the residual below bounds what the
+deliverable claims.
+
+**Every repository bound in a committed root is readable through `RepoSnapshot`, in every
+lifecycle.** `Active` controls mutation admission and nothing else. `ReadOnly` and `Deleted` remain
+snapshot-readable while bound: `Deleted` is a tombstone, not an implicit unbind, and the catalog
+entry, the permanent genesis binding and the index entries all still exist. Hiding a deleted
+repository from a principal belongs above `StoreEngine`, at the namespace/authorization layer, which
+is the only layer that knows who is asking. An **unbound** namespace is absence rather than a
+lifecycle state, and is the one error case — which is also all the frozen surface can express, since
+§5 reserves `StoreError` for inability to answer and the signature carries no lifecycle-bearing
+success value.
+
+**Residual: the non-`Active` mutation refusal is unreachable and unasserted.** Nothing transitions a
+lifecycle away from `Active` — the engine writes `Active` at creation, carries the prior value
+forward on every later publication, and `index::set_lifecycle` has no production caller. So
+`speculative_state`'s "does not admit mutation" branch cannot be reached by any caller today, and no
+test in the crate asserts it. The read rule above is therefore the rule a lifecycle transition must
+satisfy **when one lands**, not behaviour currently in service. Deliverable 8's lifecycle test builds
+its root state directly for the same reason, and asserts the read half only: the mutation half reads
+the shard writer's own repository map rather than the published root, so republishing a root does not
+reach it. Whoever implements the transition owns closing both halves.
+
 #### Carry-forward: index sealing does not yet bound what a reopen rebuilds
 
 Recorded with the index-maintenance slice (contract review 2026-07-29-C), because it bounds what

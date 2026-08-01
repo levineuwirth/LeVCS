@@ -1676,6 +1676,80 @@ B4 surface this commit touches — the emitter's remaining claims are unchanged.
 **Next, and in this dispatch:** recovery discarding an index run whose covered identity was not
 preserved, which turns 2026-07-30-B's refusal into reclamation.
 
+##### Contract review 2026-07-31-F
+
+B1 deliverable 8 — repository lifecycle and read visibility. Ruled after `RepoSnapshot` landed and
+the question could no longer be left open at the seam.
+
+**Every repository bound in a committed root is readable at the store layer, in every lifecycle.**
+`Active` controls mutation admission and nothing else. `ReadOnly` and `Deleted` both remain
+snapshot-readable while bound, because `Deleted` is a **tombstone, not an implicit unbind**: the
+catalog entry, the permanent genesis binding and the index entries all still exist, and erasing
+their visibility from underneath would be a storage mechanism answering a policy question. Hiding a
+deleted repository from a principal belongs above `StoreEngine`, at the namespace/authorization
+layer — the only layer that knows *who* is asking. A snapshot taken before a lifecycle change keeps
+reading from its captured root, as any snapshot does.
+
+An **unbound** namespace is absence rather than a lifecycle state, which is what makes it the single
+error case here. The frozen surface forces this and is worth restating: §5's error contract reserves
+`StoreError` for inability to answer, `RepoSnapshot`'s accessors are infallible, and
+`StoreEngine::snapshot` has no lifecycle-carrying success value — so the seam structurally cannot
+express "refused because deleted" without saying something the contract forbids.
+
+**Residual — the non-`Active` refusal is unreachable and unasserted.** Nothing in the crate
+transitions a lifecycle away from `Active`: the engine writes `Active` at repository creation and
+carries the prior value forward on every later publication, and `index::set_lifecycle` has no
+production caller. `speculative_state`'s "does not admit mutation" branch therefore cannot be
+reached by any caller today and is asserted by no test. The read rule above is stated as the rule a
+lifecycle transition must satisfy when one lands, not as behaviour currently in service. The
+deliverable-8 lifecycle test asserts the read half only and says so; the mutation half reads the
+shard writer's own repository map rather than the published root, so republishing a root — which is
+all a test can do without a transition — does not reach it.
+
+##### Contract review 2026-07-31-E
+
+Recovery defect found by moving the SIGKILL cycles onto production `submit`, and repaired. A crash
+between the manifest temp's fence and its rename made a shard **permanently unopenable**, at roughly
+1 in 690 kill cycles, with no operator recourse but `rm`.
+
+**`<generation>.manifest.tmp` is unreferenced scratch, not store authority.** No `CURRENT` can name
+it, `read_manifest` never opens it, `list_manifest_generations` does not see it. `install_manifest`
+step 1 therefore **rewrites it unconditionally** through the no-follow fenced writer, and nothing
+compares its bytes.
+
+The removed comparison was not a torn-write check; the leftover was a syntactically complete,
+self-consistent manifest. It differed because the *interrupted attempt's own side effects* — a
+sealed segment and a sealed index run — changed what the retry legitimately encodes for the same
+generation. A name that is stale by construction cannot be evidence about the attempt that is
+running now.
+
+**The final manifest remains authoritative.** The byte comparison stays at step 3, where
+`rename_noreplace` refuses to replace `manifests/<generation>.manifest`: a published generation
+whose bytes disagree with the one being installed is a genuine contradiction in durable state. That
+check is not weakened by the temp's being rewritten, and is separately asserted.
+
+**Security consequence.** The removed branch held the only symlink-following operations in the
+function — `Path::exists`, `std::fs::read` and `File::open` all traverse a symlink at the final
+component of a predictable, attacker-plantable name. `sys::open_or_create_regular_truncated_nofollow`
+is now the sole path to that name and refuses anything that is not a regular file.
+
+**Why no earlier gate saw it.** The pre-existing SIGKILL cycles drove the journal seam, which seals
+only when its 4 MiB journal fills and reaches roughly 48 groups per cycle — `install_manifest` was
+never once executed by them at any cycle count. The submit path reaches generation 1 within about
+160 transactions.
+
+**Residuals, recorded not fixed.** `prune_manifests` unlinks only `.manifest` names, so an orphan
+`<generation>.manifest.tmp` for a generation never re-installed lingers indefinitely — harmless now
+that nothing reads it, where before this repair it was a landmine armed for that generation. And a
+repaired image can retain an `indexes/<generation>.idx` that the republished manifest no longer
+names.
+
+**Evidence.** The preserved crash image recovers: 127 frames adopted, no manifest fallback, `CURRENT`
+and `1.manifest` republished. Three of the four new regressions fail against the unrepaired
+`install_manifest` with the exact refusal string; the fourth asserts fence-before-rename ordering,
+which the old code also satisfied, and is **explicitly non-discriminating for this repair** — it is
+an ordering invariant, not mutation evidence.
+
 ##### Contract review 2026-07-31-D
 
 B3 deliverable 8 — recovery treats synced-but-unreferenced artifacts as invisible garbage and a

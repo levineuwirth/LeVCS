@@ -1,6 +1,6 @@
 #![cfg(all(feature = "store-internals", feature = "failpoints"))]
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -221,6 +221,10 @@ fn rejected_newer_generation_forces_recovery_artifacts_above_every_immutable_nam
 
 #[test]
 fn journal_creation_reuses_one_target_scoped_temp_after_an_interrupted_attempt() {
+    // Journal creation is funnel traffic, so it can consume a fault armed by a
+    // test running beside it. It was the only test in this binary without the
+    // guard, which was harmless until one was armed here at all.
+    let _serial = faults::serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let active = dir.path().join("active");
     std::fs::create_dir(&active).expect("active");
@@ -291,14 +295,123 @@ fn recovered_prefix_resumes_one_deterministic_partial_copy() {
     );
 }
 
+/// The crash image `install_manifest` used to refuse forever, rebuilt through
+/// production code rather than committed as 350 KB of bytes.
+///
+/// The preserved image
+/// (`shards/00`: `manifests/1.manifest.tmp`, no `CURRENT`, no `1.manifest`,
+/// `segments/1-0-126.seg`, `indexes/1.idx`, `active/0.journal` holding all 127
+/// frames) is a SIGKILL between step 2 and step 3 of a *recovery's* manifest
+/// install: the attempt had sealed its segment and its index run and fenced its
+/// temp, and died before the rename published it. The shape is rebuilt here by
+/// running one real recovery — which produces exactly the artifacts the dead
+/// attempt had produced — and then undoing only what the dead attempt never got
+/// to do: the manifest is unpublished, `CURRENT` is removed, the sealed journal
+/// is restored to `active/`, and the dead attempt's own temp is put back.
+///
+/// The temp's bytes differ from what the retry will encode, and that is the
+/// whole defect: the retry's manifest names the segment the dead attempt sealed
+/// (`retained_tail_ranges`, `committed_shard_sequence`), which the dead
+/// attempt's own encoding could not have named. Before the fix this returned
+/// `store corruption: manifest temp for generation 1 contains different bytes`
+/// — the identical refusal the preserved image produces — and the root was
+/// unopenable with no recourse but `rm`.
 #[test]
-fn manifest_install_resumes_exact_temp_and_exact_final_but_rejects_difference() {
+fn a_recovery_interrupted_between_the_manifest_fence_and_its_rename_reopens() {
+    let _serial = faults::serial();
     let dir = tempfile::tempdir().expect("tempdir");
+    let root_uuid = {
+        let mut drive = ShardDrive::create(dir.path(), 0, 1).expect("create");
+        for sequence in 0..8 {
+            append(&mut drive, sequence);
+        }
+        drive.root_uuid()
+    };
+    let paths = RootLayout::new(dir.path()).shard(0);
+    let journal_path = paths.active().join("0.journal");
+    let crash_image = std::fs::read(&journal_path).expect("crash image");
+
+    // One real recovery, to produce the artifacts the interrupted attempt had
+    // already sealed before it died.
+    let sealed = ShardDrive::reopen_through_recovery(dir.path(), 0).expect("first recovery");
+    assert_eq!(sealed.recovered.manifest_generation, Some(1));
+    let published = std::fs::read(paths.manifest(1)).expect("published generation 1");
+    drop(sealed);
+
+    // Unwind everything the dead attempt never reached: the rename, the
+    // `CURRENT` install, and the unlink of the sealed journal.
+    std::fs::remove_file(paths.manifest(1)).expect("unpublish the manifest");
+    std::fs::remove_file(paths.current()).expect("remove CURRENT");
+    for entry in std::fs::read_dir(paths.active()).expect("active") {
+        std::fs::remove_file(entry.expect("entry").path()).expect("clear active");
+    }
+    std::fs::write(&journal_path, &crash_image).expect("restore the sealed journal");
+    for entry in
+        std::fs::read_dir(RootLayout::new(dir.path()).quarantine_dir()).expect("quarantine")
+    {
+        std::fs::remove_file(entry.expect("entry").path()).expect("clear quarantine");
+    }
+
+    // The dead attempt's own temp: generation 1, encoded before its segment
+    // existed, so it carries no tail range and no committed sequence — exactly
+    // the shape of the 113-byte temp in the preserved image.
+    let interrupted = Manifest {
+        root_uuid,
+        generation: 1,
+        base_generation: 0,
+        retained_tail_ranges: Vec::new(),
+        index_runs: vec![(1, "1.idx".into())],
+        checkpoints: Vec::new(),
+        committed_shard_sequence: 0,
+    }
+    .encode()
+    .expect("encode the interrupted attempt's manifest");
+    let temp = paths.manifests().join("1.manifest.tmp");
+    std::fs::write(&temp, &interrupted).expect("leftover temp");
+    assert_ne!(
+        interrupted, published,
+        "the leftover temp must differ from what the retry encodes, or this \
+         test images the wrong crash"
+    );
+    assert!(
+        std::fs::read_dir(paths.segments())
+            .expect("segments")
+            .any(|entry| entry
+                .expect("entry")
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                == Some("seg")),
+        "the interrupted attempt's sealed segment must still be on disk"
+    );
+
+    // The whole claim: the root opens, and generation 1 is republished.
+    let repaired = ShardDrive::reopen_through_recovery(dir.path(), 0)
+        .expect("a leftover temp may not make a root unopenable");
+    assert!(repaired.report.ready);
+    assert_eq!(repaired.recovered.manifest_generation, Some(1));
+    assert_eq!(repaired.adopted_shard_sequences, (0..8).collect::<Vec<_>>());
+    assert_eq!(
+        std::fs::read(paths.manifest(1)).expect("republished generation 1"),
+        published,
+        "the retry must publish its own encoding, not the dead attempt's"
+    );
+    assert!(!temp.exists(), "the temp is consumed by the rename");
+    let current = segment::read_current(&paths, &root_uuid)
+        .expect("CURRENT must read back")
+        .expect("CURRENT must name the republished generation");
+    assert_eq!(current.generation, 1);
+}
+
+/// A shard directory with nothing installed, ready for a manifest install.
+fn prepared_shard(dir: &tempfile::TempDir, counters: &DurabilityCounters) -> segment::ShardPaths {
     let layout = RootLayout::new(dir.path());
-    let counters = DurabilityCounters::default();
-    segment::initialize_root(&layout, 1, [0xC7; 16], 1, &counters).expect("initialize");
-    let paths = layout.shard(0);
-    let manifest = Manifest {
+    segment::initialize_root(&layout, 1, [0xC7; 16], 1, counters).expect("initialize");
+    layout.shard(0)
+}
+
+fn generation_one() -> Manifest {
+    Manifest {
         root_uuid: [0xC7; 16],
         generation: 1,
         base_generation: 0,
@@ -311,23 +424,167 @@ fn manifest_install_resumes_exact_temp_and_exact_final_but_rejects_difference() 
         index_runs: Vec::new(),
         checkpoints: Vec::new(),
         committed_shard_sequence: 0,
-    };
+    }
+}
+
+/// `<generation>.manifest.tmp` is unpublished scratch; `<generation>.manifest`
+/// is authority. The two names are treated differently on purpose.
+///
+/// A temp surviving a crash between its fence and its rename holds the *dead*
+/// attempt's encoding, and the retry's encoding legitimately differs from it —
+/// the interrupted attempt had already sealed a segment and an index run, so
+/// the state recovery derives its manifest from has moved. Refusing that
+/// difference made an ordinary SIGKILL an unopenable store, so the temp is
+/// rewritten. The final name keeps its comparison: two different byte strings
+/// published under one generation is a contradiction in durable state.
+#[test]
+fn manifest_install_rewrites_a_surviving_temp_but_still_refuses_a_differing_final() {
+    // Every line below is funnel traffic, and the fault registry is one
+    // process-global slot: without this the fence-ordering test's armed
+    // `FenceEio` lands here instead of there.
+    let _serial = faults::serial();
+    let counters = DurabilityCounters::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = prepared_shard(&dir, &counters);
+    let manifest = generation_one();
     let encoded = manifest.encode().expect("encode");
     let temp = paths.manifests().join("1.manifest.tmp");
-    std::fs::write(&temp, &encoded).expect("exact temp");
-    File::open(&temp)
-        .expect("open temp")
-        .sync_data()
-        .expect("fence");
-    segment::install_manifest(&paths, &manifest, 2, &counters).expect("resume exact temp");
 
-    std::fs::write(&temp, &encoded).expect("temp after final");
+    // Control: the same install onto a shard with no leftover temp at all.
+    let control_counters = DurabilityCounters::default();
+    let control_dir = tempfile::tempdir().expect("control tempdir");
+    let control_paths = prepared_shard(&control_dir, &control_counters);
+    let control_before = control_counters.snapshot();
+    segment::install_manifest(&control_paths, &manifest, 2, &control_counters)
+        .expect("install with no temp present");
+    let control = delta(control_before, control_counters.snapshot());
+
+    // A surviving temp holding someone else's bytes, which is what a crash in
+    // the one-syscall window between step 2 and step 3 leaves behind.
+    std::fs::write(&temp, [0xDD; 64]).expect("differing temp");
+    let before = counters.snapshot();
+    segment::install_manifest(&paths, &manifest, 2, &counters)
+        .expect("a differing temp is scratch, not corruption");
+    let observed = delta(before, counters.snapshot());
+
+    assert_eq!(
+        std::fs::read(paths.manifest(1)).expect("installed manifest"),
+        encoded,
+        "the install must publish this attempt's bytes, never the dead one's"
+    );
+    assert!(!temp.exists(), "the temp is consumed by the rename");
+    // Rewritten through the fenced writer rather than adopted, read out of the
+    // durability funnel rather than argued from the source. Byte for byte and
+    // fence for fence this cost what a fresh temp costs; the one extra counted
+    // mutation is the `truncate` that empties the surviving file, which is what
+    // says it was emptied and rewritten rather than reused.
+    assert_eq!(
+        observed.0, control.0,
+        "a rewritten temp must be fenced exactly as a fresh one is"
+    );
+    assert_eq!(
+        observed.2, control.2,
+        "every published byte must have been written by this attempt"
+    );
+    assert_eq!(
+        observed.1,
+        control.1 + 1,
+        "the surviving temp must be truncated before it is rewritten"
+    );
+
+    // Exact temp, exact final: the ordinary idempotent retry still resumes.
+    std::fs::write(&temp, &encoded).expect("exact temp after final");
     segment::install_manifest(&paths, &manifest, 2, &counters)
         .expect("resume after final publication");
     assert!(!temp.exists());
 
-    std::fs::write(&temp, [0xDD; 64]).expect("different temp");
+    // The authoritative name is still compared, and still fatal.
+    std::fs::write(paths.manifest(1), [0xEE; 64]).expect("differing final");
+    std::fs::write(&temp, &encoded).expect("temp alongside a differing final");
     let error = segment::install_manifest(&paths, &manifest, 2, &counters)
-        .expect_err("different temp must not be overwritten");
-    assert!(error.to_string().contains("different bytes"));
+        .expect_err("a differing final manifest is corruption");
+    assert!(
+        error
+            .to_string()
+            .contains("already exists with different contents"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The temp is written, never read, and never followed.
+///
+/// The removed branch reached the surviving temp through `Path::exists`,
+/// `std::fs::read`, and `File::open`, all of which traverse a symlink at the
+/// final component of a name an attacker can plant. The rewrite goes through
+/// the no-follow writer instead, which refuses anything that is not a regular
+/// file at that name.
+#[test]
+fn a_symlink_planted_at_the_manifest_temp_is_refused_and_never_written_through() {
+    let _serial = faults::serial();
+    let counters = DurabilityCounters::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = prepared_shard(&dir, &counters);
+    let manifest = generation_one();
+
+    let outside = dir.path().join("outside-the-root");
+    std::fs::write(&outside, b"not the store's to write").expect("victim file");
+    std::os::unix::fs::symlink(&outside, paths.manifests().join("1.manifest.tmp"))
+        .expect("plant the link");
+
+    let error = segment::install_manifest(&paths, &manifest, 2, &counters)
+        .expect_err("a symlink at the temp name must not be followed");
+    assert!(
+        matches!(error, levcs_store::StoreError::UnrecognizedLayout(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&outside).expect("victim survives"),
+        b"not the store's to write",
+        "the install wrote through the planted link"
+    );
+    assert!(
+        !paths.manifest(1).exists(),
+        "nothing may have been published"
+    );
+}
+
+/// The temp is fenced *before* the rename publishes it, not merely written.
+///
+/// Injected at the fence rather than argued from the source: with the fence
+/// failing, the final name must not exist, which is only possible if the fence
+/// precedes the rename.
+#[test]
+fn a_rewritten_manifest_temp_is_fenced_before_the_rename_publishes_it() {
+    let serial = faults::serial();
+    let counters = DurabilityCounters::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = prepared_shard(&dir, &counters);
+    let manifest = generation_one();
+    let temp = paths.manifests().join("1.manifest.tmp");
+    std::fs::write(&temp, [0xDD; 64]).expect("differing temp");
+
+    faults::arm(&serial, faults::Fault::FenceEio);
+    let error = segment::install_manifest(&paths, &manifest, 2, &counters)
+        .expect_err("an unfenced manifest must not be published");
+    faults::disarm(&serial);
+
+    assert!(
+        !paths.manifest(1).exists(),
+        "the rename ran despite the fence failing: {error}"
+    );
+    assert!(
+        !paths.current().exists(),
+        "nothing may be published behind a failed fence: {error}"
+    );
+}
+
+fn delta(
+    before: levcs_store::DurabilityCounterSnapshot,
+    after: levcs_store::DurabilityCounterSnapshot,
+) -> (u64, u64, u64) {
+    (
+        after.fdatasync - before.fdatasync,
+        after.write_vectored - before.write_vectored,
+        after.bytes_written - before.bytes_written,
+    )
 }

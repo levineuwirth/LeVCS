@@ -773,7 +773,7 @@ pub fn unlink_sealed_journal(
 /// a replacing rename:
 ///
 /// ```text
-/// 1  write manifests/<generation>.manifest.tmp   (never an existing name)
+/// 1  write manifests/<generation>.manifest.tmp   (rewritten if one survives)
 /// 2  fdatasync it
 /// 3  rename_noreplace -> manifests/<generation>.manifest
 /// 4  fsync_dir manifests/
@@ -787,6 +787,38 @@ pub fn unlink_sealed_journal(
 /// Step 6 is the visibility boundary. Steps 1–4 are what give recovery a
 /// predecessor to fall back to when `CURRENT` or its referent does not
 /// validate.
+///
+/// # A surviving temp is scratch, and a differing one is not corruption
+///
+/// `<generation>.manifest.tmp` is unpublished: no `CURRENT` can name it,
+/// [`read_manifest`] never opens it, and [`list_manifest_generations`] does not
+/// see it. It is this call's scratch space and nothing else's authority. A
+/// crash between step 2 and step 3 leaves one behind, and the *next* attempt's
+/// manifest for the same generation legitimately differs from it, because the
+/// interrupted attempt got further than the temp records — it had already
+/// sealed a segment and an index run, so the state recovery encodes on the
+/// retry has moved on from what the dead attempt encoded. Step 1 therefore
+/// **rewrites** the name unconditionally.
+///
+/// An earlier version compared the surviving bytes against the encoding and
+/// returned [`StoreError::Corruption`] when they differed. That turned an
+/// ordinary SIGKILL in a one-syscall window into a permanently unopenable
+/// shard with no operator recourse but `rm` — observed at roughly 1 in 690 kill
+/// cycles. Restoring that comparison here would restore the defect: a reader
+/// who wants to "fix" a differing temp should read the next paragraph instead.
+///
+/// The comparison belongs on the **final** name and stays there, at step 3.
+/// `manifests/<generation>.manifest` is authoritative, `rename_noreplace`
+/// refuses to replace it, and a published generation whose bytes disagree with
+/// the one being installed is a genuine contradiction in durable state. That
+/// check is not weakened by this one being absent.
+///
+/// Rewriting rather than reading also removes the only symlink-following
+/// operations in this function. `Path::exists`, `std::fs::read`, and
+/// `File::open` all traverse a symlink at the final component, and the temp is
+/// a predictable, attacker-plantable name; `write_fenced` opens it with
+/// `sys::open_or_create_regular_truncated_nofollow`, which refuses anything
+/// that is not a regular file at that name.
 pub fn install_manifest(
     paths: &ShardPaths,
     manifest: &Manifest,
@@ -798,22 +830,11 @@ pub fn install_manifest(
     let tmp = manifests.join(format!("{}.tmp", manifest_filename(manifest.generation)));
 
     let encoded = manifest.encode()?;
-    // 1, 2
-    if tmp.exists() {
-        let existing = std::fs::read(&tmp)?;
-        if existing != encoded {
-            return Err(StoreError::Corruption(format!(
-                "manifest temp for generation {} contains different bytes",
-                manifest.generation
-            )));
-        }
-        let file = File::open(&tmp)?;
-        // Exact visible bytes do not prove the interrupted attempt reached its
-        // fence. Fence them again before publishing the final name.
-        sys::fdatasync(&file, counters)?;
-    } else {
-        write_fenced(&tmp, &encoded, counters)?;
-    }
+    // 1, 2 — unconditional. A surviving temp is this call's own scratch from an
+    // interrupted attempt; its bytes are neither authority nor evidence, and
+    // whatever they hold, the fence below is what makes the bytes being
+    // published durable. See the note above before adding a comparison here.
+    write_fenced(&tmp, &encoded, counters)?;
     // 3 — never overwrite an existing generation.
     if let Err(e) = sys::rename_noreplace(&tmp, &final_path) {
         if e.kind() != std::io::ErrorKind::AlreadyExists {

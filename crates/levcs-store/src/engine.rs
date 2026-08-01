@@ -352,9 +352,56 @@ impl StoreEngine {
     /// Acquire exactly one committed root and derive a repository view from
     /// it. Readers never observe an index entry newer than their captured
     /// root (plan §5.3).
-    pub fn snapshot(&self, _repo: NamespaceId) -> Result<RepoSnapshot, StoreError> {
-        Err(StoreError::NotImplemented(
-            "StoreEngine::snapshot — B1 NamespaceTxn, scope 6-B1 deliverable 8",
+    ///
+    /// "Exactly one" is the load-bearing word and it is why this is a single
+    /// `load_full`. A snapshot that re-read the `ArcSwap` per accessor could
+    /// answer `repo_sequence()` from one publication and `locate()` from the
+    /// next, which is precisely the torn read §5.3 forbids — and it would do so
+    /// only under concurrent publication, so it would pass every serial test.
+    ///
+    /// # Lifecycle and read visibility (normative)
+    ///
+    /// **Every repository bound in a committed root is readable here, in every
+    /// lifecycle.** `Active` controls *mutation admission* and nothing else:
+    /// `speculative_state` refuses a non-`Active` namespace, and this seam does
+    /// not. (That refusal is currently unreachable — nothing transitions a
+    /// lifecycle away from `Active` yet — so it is stated here as the rule the
+    /// transition must satisfy when it lands, not as behaviour in service.) `ReadOnly` and `Deleted` both remain snapshot-readable while bound,
+    /// because `Deleted` is a tombstone rather than an implicit unbind — the
+    /// catalog entry, the genesis binding, and the index entries all still
+    /// exist, and a store layer that pretended otherwise would be answering a
+    /// policy question with a storage mechanism.
+    ///
+    /// Hiding a deleted repository from a principal belongs above
+    /// `StoreEngine`, at the namespace/authorization layer, which is the only
+    /// layer that knows *who* is asking. Two consequences worth stating so no
+    /// caller has to infer them: a snapshot taken before a lifecycle change
+    /// keeps reading from its captured root, as any snapshot does; and there is
+    /// no `StoreError` for "deleted", by construction — scope §5 reserves
+    /// `StoreError` for inability to answer, never a lifecycle state.
+    ///
+    /// Binding is checked here rather than in the accessors because the frozen
+    /// `RepoSnapshot` signature makes them infallible. An **unbound** namespace
+    /// is absence rather than a lifecycle state, which is exactly what makes it
+    /// the one error case.
+    pub fn snapshot(&self, repo: NamespaceId) -> Result<RepoSnapshot, StoreError> {
+        let root = self.shared.committed.load_full();
+        let state = match root.repo(&repo) {
+            Some(state) => Arc::clone(state),
+            // The only allocating path in this function, and it is the one that
+            // returns no snapshot.
+            None => {
+                return Err(StoreError::Conflict(format!(
+                    "namespace {} is not bound in the committed root",
+                    repo.to_hex()
+                )))
+            }
+        };
+        Ok(RepoSnapshot::new(
+            root,
+            repo,
+            state,
+            self.shared.shard_count,
         ))
     }
 
@@ -6845,6 +6892,325 @@ mod tests {
                 .expect("a later append is allowed");
             assert_eq!(later.repo_sequence, 1);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Deliverable 8: `RepoSnapshot`
+    // -----------------------------------------------------------------------
+
+    /// A snapshot answers from the publication it captured, and nothing it
+    /// reports moves underneath it.
+    #[test]
+    fn a_snapshot_is_pinned_to_the_publication_it_captured() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let engine = open(&serial, temporary.path(), 1);
+        let namespace = NamespaceId([0xd1; 32]);
+
+        block_on(engine.submit(create_transaction(namespace, 1))).expect("create");
+        let before = engine.snapshot(namespace).expect("a bound repository");
+        assert_eq!(before.namespace(), namespace);
+        assert_eq!(before.genesis_authority(), genesis_object().id);
+        assert_eq!(before.repo_sequence(), 0);
+        let blob = ObjectId([0xd2; 32]);
+        assert_eq!(before.locate(blob).expect("locate"), None);
+
+        block_on(engine.submit(push_transaction(namespace, 2, 0xd2, None))).expect("push");
+
+        // The captured root is immutable, so the snapshot taken before the
+        // push still reports the state that publication had — this is the
+        // §5.3 property, and it is why `snapshot` loads the `ArcSwap` exactly
+        // once instead of per accessor.
+        assert_eq!(before.repo_sequence(), 0);
+        assert_eq!(
+            before.locate(blob).expect("locate"),
+            None,
+            "an object published after the capture is invisible through it"
+        );
+
+        let after = engine.snapshot(namespace).expect("a bound repository");
+        assert_eq!(after.repo_sequence(), 1);
+        let located = after
+            .locate(blob)
+            .expect("locate")
+            .expect("the pushed blob is visible to a later snapshot");
+        assert_eq!(located.object_type, ObjectType::Blob);
+        assert!(
+            located.len > 0,
+            "the location names the whole certified record: {located:?}"
+        );
+
+        assert!(
+            !Arc::ptr_eq(before.committed_root(), after.committed_root()),
+            "two snapshots across a publication must not share one root"
+        );
+    }
+
+    /// Plan §4's resource invariant, asserted with the case that makes it
+    /// non-trivial: the two repositories hold **the same object**, so a
+    /// content-addressed index that forgot its namespace would answer both.
+    #[test]
+    fn identical_bytes_in_another_repository_are_not_readable_here() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let engine = open(&serial, temporary.path(), 1);
+        let mine = NamespaceId([0xe1; 32]);
+        let theirs = NamespaceId([0xe2; 32]);
+
+        block_on(engine.submit(create_transaction(mine, 1))).expect("create mine");
+        block_on(engine.submit(create_transaction(theirs, 2))).expect("create theirs");
+        block_on(engine.submit(push_transaction(mine, 3, 0xe9, None))).expect("push mine");
+
+        let shared = ObjectId([0xe9; 32]);
+        assert!(
+            engine
+                .snapshot(mine)
+                .expect("mine")
+                .locate(shared)
+                .expect("locate")
+                .is_some(),
+            "the repository that published the object can read it"
+        );
+        assert_eq!(
+            engine
+                .snapshot(theirs)
+                .expect("theirs")
+                .locate(shared)
+                .expect("locate"),
+            None,
+            "the same object ID in another repository is not readable here"
+        );
+
+        // And the exclusion is membership, not ordering: publishing the same
+        // bytes into the second repository makes them readable there too,
+        // through a location of its own.
+        block_on(engine.submit(push_transaction(theirs, 4, 0xe9, None))).expect("push theirs");
+        let ours = engine
+            .snapshot(theirs)
+            .expect("theirs")
+            .locate(shared)
+            .expect("locate")
+            .expect("now published here as well");
+        let originally = engine
+            .snapshot(mine)
+            .expect("mine")
+            .locate(shared)
+            .expect("locate")
+            .expect("still published there");
+        assert_ne!(
+            (ours.segment_generation, ours.offset, ours.shard_sequence),
+            (
+                originally.segment_generation,
+                originally.offset,
+                originally.shard_sequence
+            ),
+            "two repositories holding equal bytes hold them in distinct records"
+        );
+    }
+
+    /// An unbound repository has no state to view. This is absence rather than
+    /// a lifecycle state, which is what makes it a `StoreError` at all.
+    #[test]
+    fn an_unbound_repository_has_no_snapshot() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let engine = open(&serial, temporary.path(), 1);
+
+        // `.err()` rather than matching the `Result`: a `Debug` on
+        // `RepoSnapshot` would format the whole captured root, so the type
+        // deliberately does not have one.
+        match engine.snapshot(NamespaceId([0xf3; 32])).err() {
+            Some(StoreError::Conflict(reason)) => {
+                assert!(reason.contains("is not bound"), "{reason}");
+            }
+            other => panic!("an unbound repository must not produce a snapshot: {other:?}"),
+        }
+    }
+
+    /// Deliverable 8's acceptance criterion, as a measured figure.
+    ///
+    /// Two claims, asserted separately so a failure says which one broke:
+    ///
+    /// 1. Taking a snapshot allocates **nothing**. Every field is an `Arc`
+    ///    clone or a `Copy` scalar and the value is returned by move, so a
+    ///    non-zero figure means something was built.
+    /// 2. The figure does not move when the index is a hundred times larger.
+    ///    This is the claim that survives an implementation change: a future
+    ///    `RepoSnapshot` that legitimately allocates a fixed-size handle still
+    ///    must not allocate per index entry.
+    ///
+    /// Claim 2 is not implied by claim 1 once claim 1 is relaxed, and claim 1
+    /// is not implied by claim 2 — an implementation that copies a constant 4
+    /// KiB satisfies invariance and still copies. Hence both.
+    #[test]
+    fn snapshot_allocates_nothing_and_does_not_grow_with_the_index() {
+        let serial = writer_serial();
+        let namespace = NamespaceId([0xc7; 32]);
+
+        let sparse_root = tempfile::tempdir().expect("tempdir");
+        let sparse = open(&serial, sparse_root.path(), 1);
+        block_on(sparse.submit(create_transaction(namespace, 1))).expect("create");
+
+        let dense_root = tempfile::tempdir().expect("tempdir");
+        let dense = open(&serial, dense_root.path(), 1);
+        block_on(dense.submit(create_transaction(namespace, 1))).expect("create");
+        // `0xa1` is the genesis authority's object ID; reusing it as a blob
+        // would be a re-index of one object at a second location, which the
+        // delta refuses outright.
+        let genesis = genesis_object().id.0[0];
+        let mut published = 0u64;
+        for step in 2u8..=201 {
+            if step == genesis {
+                continue;
+            }
+            block_on(dense.submit(push_transaction(namespace, step, step, None))).expect("push");
+            published += 1;
+        }
+
+        let sparse_entries = index_entries(&sparse.committed_root());
+        let dense_entries = index_entries(&dense.committed_root());
+        assert_eq!(sparse_entries, 1, "the create publishes the genesis object");
+        assert_eq!(dense_entries, published + 1);
+        assert!(
+            dense_entries >= sparse_entries * 100,
+            "the two indexes must differ enough for an O(n) copy to show: \
+             {sparse_entries} vs {dense_entries}"
+        );
+
+        use crate::snapshot::alloc_probe;
+
+        // Warm-up: the first snapshot on this thread pays one-time lazy
+        // initialization (arc-swap's per-thread debt slot) that no later
+        // caller pays. Measuring it would report a constant that has nothing
+        // to do with the index.
+        drop(alloc_probe::measure(|| sparse.snapshot(namespace)));
+        drop(alloc_probe::measure(|| dense.snapshot(namespace)));
+
+        let (sparse_snapshot, sparse_cost) = alloc_probe::measure(|| sparse.snapshot(namespace));
+        let (dense_snapshot, dense_cost) = alloc_probe::measure(|| dense.snapshot(namespace));
+        sparse_snapshot.expect("a bound repository");
+        dense_snapshot.expect("a bound repository");
+
+        assert_eq!(
+            sparse_cost.blocks, 0,
+            "taking a snapshot over {sparse_entries} entries allocated: {sparse_cost:?}"
+        );
+        assert_eq!(
+            dense_cost.blocks, 0,
+            "taking a snapshot over {dense_entries} entries allocated: {dense_cost:?}"
+        );
+        assert_eq!(
+            sparse_cost, dense_cost,
+            "a {dense_entries}-entry index must cost exactly what a {sparse_entries}-entry \
+             index costs; {sparse_cost:?} vs {dense_cost:?} is a per-entry cost"
+        );
+    }
+
+    /// Rebuild a root with one repository's lifecycle changed.
+    ///
+    /// The state is built here rather than reached through `submit` because no
+    /// production path sets a lifecycle other than `Active` yet: the engine
+    /// writes `Active` at creation and carries the prior value forward on every
+    /// later publication. Asserting the read rule needs the state to exist, and
+    /// waiting for a transition that does not exist would leave the rule
+    /// unasserted — which is how a "documented" behaviour ends up untested.
+    fn with_lifecycle(
+        root: &CommittedRoot,
+        namespace: NamespaceId,
+        lifecycle: NamespaceLifecycle,
+    ) -> CommittedRoot {
+        let mut repositories = root.repositories().clone();
+        let before = Arc::clone(repositories.get(&namespace).expect("a bound repository"));
+        repositories.insert(
+            namespace,
+            Arc::new(RepoState {
+                lifecycle,
+                ..(*before).clone()
+            }),
+        );
+        CommittedRoot::new(
+            repositories,
+            root.index().clone(),
+            root.terminal_statuses().clone(),
+            root.shard_committed_sequences().clone(),
+            root.retained_generations().clone(),
+        )
+    }
+
+    /// Contract review ruling: `Active` gates mutation, not reads.
+    ///
+    /// This asserts the read half only, and the omission is deliberate rather
+    /// than an oversight. The mutation half lives in `speculative_state`, which
+    /// reads the **shard writer's** repository map, not the published root — so
+    /// republishing a root with a changed lifecycle, which is what this test
+    /// can do, does not reach it. Driving it would need a lifecycle transition,
+    /// and none exists: the engine writes `Active` at creation and carries the
+    /// prior value forward everywhere else, so `admit_mutation`'s non-`Active`
+    /// refusal is currently unreachable in production and unasserted anywhere
+    /// in the crate. Recorded rather than papered over with a test that
+    /// exercises a path no caller can take.
+    #[test]
+    fn a_bound_repository_stays_readable_in_every_lifecycle() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let engine = open(&serial, temporary.path(), 1);
+        let namespace = NamespaceId([0xb1; 32]);
+        let blob = ObjectId([0xb2; 32]);
+
+        block_on(engine.submit(create_transaction(namespace, 1))).expect("create");
+        block_on(engine.submit(push_transaction(namespace, 2, 0xb2, None))).expect("push");
+
+        for lifecycle in [NamespaceLifecycle::ReadOnly, NamespaceLifecycle::Deleted] {
+            let published = with_lifecycle(&engine.committed_root(), namespace, lifecycle);
+            engine.shared.committed.store(Arc::new(published));
+
+            let snapshot = engine
+                .snapshot(namespace)
+                .unwrap_or_else(|e| panic!("{lifecycle:?} must remain readable: {e}"));
+            assert_eq!(snapshot.repo_sequence(), 1, "{lifecycle:?}");
+            assert_eq!(
+                snapshot.genesis_authority(),
+                genesis_object().id,
+                "{lifecycle:?} is a tombstone, not an unbind: the identity survives"
+            );
+            assert!(
+                snapshot.locate(blob).expect("locate").is_some(),
+                "objects committed to a {lifecycle:?} repository stay locatable"
+            );
+        }
+
+        // The seam does not consult the lifecycle at all, which is the positive
+        // form of the rule: an `Active` root read back after the loop answers
+        // exactly what the `Deleted` one did.
+        let restored = with_lifecycle(
+            &engine.committed_root(),
+            namespace,
+            NamespaceLifecycle::Active,
+        );
+        engine.shared.committed.store(Arc::new(restored));
+        let active = engine.snapshot(namespace).expect("Active");
+        assert_eq!(active.repo_sequence(), 1);
+        assert!(active.locate(blob).expect("locate").is_some());
+
+        // And absence is still the one error case, which is the distinction the
+        // whole rule rests on: unbound is not a lifecycle.
+        assert!(engine.snapshot(NamespaceId([0xbe; 32])).is_err());
+    }
+
+    fn index_entries(root: &CommittedRoot) -> u64 {
+        let deltas: u64 = root
+            .index()
+            .delta_layers()
+            .iter()
+            .map(|layer| layer.delta.len())
+            .sum();
+        let runs: u64 = root
+            .index()
+            .sealed_runs()
+            .iter()
+            .map(|run| run.entry_count())
+            .sum();
+        deltas + runs
     }
 }
 

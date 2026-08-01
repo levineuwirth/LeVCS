@@ -321,6 +321,30 @@ const FORBIDDEN: &[&str] = &[
 /// semicolon-terminated `static` or `const` can begin a block initializer there
 /// and close with `};`. Any other shape — including an item header rustfmt has
 /// split across lines — is a scanner error rather than a guess.
+/// Remove a leading visibility qualifier from an item header.
+///
+/// `Some(rest)` when the header carries none or carries one this recognizes —
+/// `pub`, `pub(crate)`, `pub(super)`, `pub(in a::b)`. `None` when it begins
+/// `pub` and what follows is not a qualifier this can parse, which keeps the
+/// caller's refusal fail-closed: an unparsable header must stay unrecognized
+/// rather than fall through to a shape check that happens to succeed.
+///
+/// Rust visibility never nests parentheses, so the first `)` closes the
+/// qualifier. An unterminated one is `None`, not "to end of line".
+fn strip_visibility(item: &str) -> Option<&str> {
+    let Some(rest) = item.strip_prefix("pub") else {
+        return Some(item);
+    };
+    if let Some(inside) = rest.strip_prefix('(') {
+        let close = inside.find(')')?;
+        return Some(inside[close + 1..].trim_start());
+    }
+    // `pub` must be a whole token: `pubs` and `public_helper` are identifiers,
+    // not qualifiers, and treating them as one would strip a real item name.
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
 fn scan_for_unfunnelled_calls(text: &str) -> Result<Vec<(usize, String)>, String> {
     #[derive(PartialEq)]
     enum Exempt {
@@ -365,7 +389,13 @@ fn scan_for_unfunnelled_calls(text: &str) -> Result<Vec<(usize, String)>, String
                 ));
             };
             let item = item.trim_start();
-            let recognized_braced_item = item.starts_with("mod ") || item.starts_with("impl ");
+            // `impl` cannot carry a visibility; `mod` can, and a test-only
+            // module that something outside it must name needs one. Both stay
+            // narrow on purpose — a visibility qualifier is accepted only in
+            // front of `mod`, and only when it parses, so an unrecognized
+            // header still refuses instead of guessing.
+            let recognized_braced_item = item.starts_with("impl ")
+                || strip_visibility(item).is_some_and(|item| item.starts_with("mod "));
             if item.ends_with('{') && recognized_braced_item {
                 exempt = Exempt::UntilUnindentedBrace;
                 index = head + 1;
@@ -536,6 +566,92 @@ mod support {
         lines(scan_for_unfunnelled_calls(stacked).expect("stacked attributes scan")).is_empty(),
         "further attributes and doc comments must not hide the item's shape"
     );
+
+    // A visibility-qualified test module is the same braced shape, and the
+    // exemption must still end at *that module's* closing brace rather than
+    // running on. Every qualifier is checked, because accepting `pub mod` and
+    // silently refusing `pub(crate) mod` is the failure this replaced: a
+    // `#[cfg(test)] pub(crate) mod` hard-failed the whole guard, so test-only
+    // code that anything outside its file had to name could not be written
+    // where it belonged.
+    for qualifier in ["pub", "pub(crate)", "pub(super)", "pub(in crate::store)"] {
+        let source = format!(
+            "\
+#[cfg(test)]
+{qualifier} mod probe {{
+    fn setup() {{
+        std::fs::write(p, b\"\");
+    }}
+}}
+
+fn ship() {{
+    std::fs::remove_file(p);
+}}
+"
+        );
+        assert_eq!(
+            lines(
+                scan_for_unfunnelled_calls(&source)
+                    .unwrap_or_else(|e| panic!("`{qualifier} mod` must scan: {e}"))
+            ),
+            vec![9],
+            "`{qualifier} mod` must be exempt, and the call after it must not be"
+        );
+    }
+
+    // Fail-closed is the half that matters. A qualifier the stripper cannot
+    // parse leaves the header unrecognized, so the scanner refuses rather than
+    // falling through to a shape check that would have latched the exemption
+    // through `ship`.
+    let unterminated = "\
+#[cfg(test)]
+pub(crate mod probe {
+    fn setup() {
+        std::fs::write(p, b\"\");
+    }
+}
+
+fn ship() {
+    std::fs::write(p, b\"\");
+}
+";
+    let reason = scan_for_unfunnelled_calls(unterminated)
+        .expect_err("an unparsable visibility qualifier must not be guessed at");
+    assert!(
+        reason.contains("cannot bound") && reason.contains("pub(crate mod probe"),
+        "{reason}"
+    );
+
+    // And `pub` is only a qualifier as a whole token. `pubmod` is an item name
+    // this scanner does not know, not a module.
+    let not_a_qualifier = "\
+#[cfg(test)]
+pubmod probe {
+    fn setup() {
+        std::fs::write(p, b\"\");
+    }
+}
+";
+    assert!(scan_for_unfunnelled_calls(not_a_qualifier)
+        .expect_err("`pubmod` is not `pub mod`")
+        .contains("cannot bound"),);
+
+    // A qualifier in front of a shape that is still unsupported stays
+    // unsupported: this widened which *modules* are recognized, not which
+    // items are.
+    let qualified_unsupported = "\
+#[cfg(test)]
+pub(crate) static HOOK: LazyLock<()> = LazyLock::new(|| {
+    setup();
+});
+
+fn ship() {
+    std::fs::write(p, b\"\");
+}
+";
+    assert!(scan_for_unfunnelled_calls(qualified_unsupported)
+        .expect_err("a qualified block initializer is still not a braced test item")
+        .contains("cannot bound"),);
 
     // A shape the scanner cannot bound is a failure, not an assumption. A
     // multi-line item header is the realistic way to produce one.

@@ -1676,6 +1676,53 @@ B4 surface this commit touches — the emitter's remaining claims are unchanged.
 **Next, and in this dispatch:** recovery discarding an index run whose covered identity was not
 preserved, which turns 2026-07-30-B's refusal into reclamation.
 
+##### Contract review 2026-07-31-G
+
+Harness safety. A confirmed test-isolation defect in `levcs-store`'s own lib test binary, found by
+audit after the same defect was repaired once in `tests/recovery_step8.rs`, and repaired
+structurally rather than site by site.
+
+**The defect.** `sys` owns a process-global fault registry. `arm` takes `&FaultSerial`, so an
+unguarded *arm* was always a compile error — but an unguarded *consumer* was not. Physical faults
+match **by kind, not location**, so any funnel call of the right kind consumes any armed fault,
+whoever armed it. Cargo runs a binary's tests on several threads. Filtered to `b3_tests`,
+`checkpoint::tests` and the `DirSyncEio` arming test, the unrepaired binary **failed 20 of 20 runs**,
+with both halves of the defect visible at once: unrelated tests receiving the fault, and the arming
+test losing it. This was never a rare race — the full gate passed only because full-suite scheduling
+happens not to collide, which is why it survived so long.
+
+**Root cause.** `sys` had no counterpart for `serial`/`arm`/`FaultSerial` without the `failpoints`
+feature; those symbols did not exist, so the no-op shim was duplicated per caller and there was no
+one-line way to take the lock from `checkpoint.rs` or `staging.rs`. Six modules never adopted it for
+exactly that reason.
+
+**The repair.** `sys` is canonical — the real `FaultSerial` under `failpoints`, a same-shaped no-op
+under `cfg(test)` without it. Where funnel traffic enters through a helper, the helper now
+**requires** `&FaultSerial`: `staging::layout`, `checkpoint::counters`, `segment::counters`,
+`engine::options`, and four in `engine_matrix`. That is the substance. A binding a future test can
+forget is temporary; a parameter it cannot forget is permanent, and the obligation holds in **both**
+configurations because the no-op token is still a required argument — deleting one on default
+features fails with `E0061`.
+
+**Bounds.** `frame_golden` keeps a private shim: it is an integration binary compiling in both
+configurations, and `sys`'s `cfg(test)` items do not cross the crate boundary, so closing it would
+mean exposing a no-op `drive::faults` in the default build — a public-API change to buy uniformity,
+correctly declined. `crash_matrix` is bound preventively; its failpoints are point-matched and
+`StoreEngine::open` reaches none of them, so it cannot fire until someone arms a physical fault
+there. `ShortWrite`, `NoSpace`, `ReadEio` and `CursorSkew` are armed nowhere in this binary, so
+those bindings are preventive too: the helper parameters cover anything routed through them, but a
+new direct-call test would still need its own.
+
+**Separate from §5.2.** No crate outside `levcs-store` references this registry, so this mechanism
+cannot explain the `levcs-cli` and `levcs-instance` one-off failures. That is independent support
+for keeping the two open issues apart rather than an assumption.
+
+**Process note.** The repair was produced in a worktree whose branch was six commits stale, which the
+implementer fast-forwarded with `git merge --ff-only` despite a standing instruction not to mutate
+git state. Recorded as a deviation, and recorded as harmless: the tree was clean, the merge base was
+`HEAD`, nothing was discarded or committed, and it was disclosed rather than hidden. Noted so the
+instruction stays meaningful, not because this instance cost anything.
+
 ##### Contract review 2026-07-31-F
 
 B1 deliverable 8 — repository lifecycle and read visibility. Ruled after `RepoSnapshot` landed and

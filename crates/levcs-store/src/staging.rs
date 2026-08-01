@@ -4490,7 +4490,24 @@ mod b3_tests {
     /// The lock is returned, not dropped: it is the ownership proof, and a
     /// fixture that let it die would be testing a constructor production can
     /// never reach.
-    fn layout(directory: &TempDir) -> (StoreOptions, RecoverySession) {
+    ///
+    /// # Why the `&FaultSerial`
+    ///
+    /// `initialize_root` fences directories through the funnel, and the fault
+    /// registry it consults is one process-global slot matched by *kind* rather
+    /// than by call site. `engine.rs` arms `Fault::DirSyncEio` in this same test
+    /// binary, so any unguarded `fsync_dir` running beside it either eats that
+    /// fault — failing the arming test — or receives it and panics here.
+    ///
+    /// Eighteen tests below reach the funnel through this one function. Binding
+    /// the token in eighteen bodies would close today's hole and leave the
+    /// nineteenth test free to forget; a parameter cannot be forgotten, and the
+    /// forgetting is what turns this into an intermittent failure nobody can
+    /// place. `engine.rs`'s `options(&serial, ..)` is the same move one layer up.
+    fn layout(
+        _serial: &crate::sys::FaultSerial,
+        directory: &TempDir,
+    ) -> (StoreOptions, RecoverySession) {
         let mut options = StoreOptions::new(directory.path());
         options.shard_count = 4;
         crate::segment::initialize_root(
@@ -4614,7 +4631,8 @@ mod b3_tests {
     #[test]
     fn an_adopted_pin_survives_the_reopen_without_recharging_its_budget() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (binding, chunk) = sealable([31; 16]);
         let session_id = binding.session.session_id;
 
@@ -4753,7 +4771,8 @@ mod b3_tests {
     #[test]
     fn a_second_finalizer_is_refused_rather_than_issued_a_second_pin() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, _marker, _install) = sealed(&directory, &lock, options, [41; 16]);
 
         let first = session
@@ -4783,7 +4802,8 @@ mod b3_tests {
     #[test]
     fn expiry_after_finalization_reclaims_nothing() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) = sealed(&directory, &lock, options, [42; 16]);
         let adoption = session.finalize(0).expect("pin");
 
@@ -4830,7 +4850,8 @@ mod b3_tests {
     #[test]
     fn expiry_during_the_finalize_admission_window_reclaims_nothing() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, _session, marker, _install) = sealed(&directory, &lock, options, [45; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
 
@@ -4879,7 +4900,8 @@ mod b3_tests {
     #[test]
     fn a_definitive_pre_append_failure_returns_a_live_session_to_sealed() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) = sealed(&directory, &lock, options, [43; 16]);
 
         let adoption = session.finalize(0).expect("pin");
@@ -4921,7 +4943,8 @@ mod b3_tests {
     #[test]
     fn a_transferred_pin_reconstructs_and_is_offered_to_recovery() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let session_id = [44; 16];
         let shard =
             StoreOptions::shard_of(&NamespaceId::from(ObjectId([7; 32])), options.shard_count);
@@ -5058,7 +5081,8 @@ mod b3_tests {
     #[test]
     fn cleanup_declines_a_referenced_session_and_reclaims_an_unreferenced_one() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) = sealed(&directory, &lock, options, [51; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
 
@@ -5145,7 +5169,8 @@ mod b3_tests {
     #[test]
     fn cleanup_will_not_delete_through_a_root_older_than_the_adoption() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) = sealed(&directory, &lock, options, [53; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
 
@@ -5211,7 +5236,8 @@ mod b3_tests {
     #[test]
     fn a_committed_projection_resolves_whole_or_not_at_all() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, _session, marker, install) = sealed(&directory, &lock, options, [63; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
         let namespace = NamespaceId::from(ObjectId([7; 32]));
@@ -5306,7 +5332,8 @@ mod b3_tests {
             ),
         ] {
             let directory = TempDir::new().unwrap();
-            let (mut options, lock) = layout(&directory);
+            let serial = crate::sys::serial();
+            let (mut options, lock) = layout(&serial, &directory);
             adjust(&mut options);
             let (staging, _session, _marker, install) =
                 sealed(&directory, &lock, options, [68; 16]);
@@ -5340,7 +5367,8 @@ mod b3_tests {
     #[test]
     fn a_chunk_swapped_for_another_of_the_same_shape_is_refused() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, _session, marker, install) = sealed(&directory, &lock, options, [66; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
         let namespace = NamespaceId::from(ObjectId([7; 32]));
@@ -5435,7 +5463,8 @@ mod b3_tests {
     #[test]
     fn recovery_notifications_end_a_transferred_pin_either_way() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let namespace = NamespaceId::from(ObjectId([7; 32]));
 
         // Committed.
@@ -5592,7 +5621,8 @@ mod b3_tests {
     #[test]
     fn an_adoption_at_sequence_zero_needs_a_root_that_says_so() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) = sealed(&directory, &lock, options, [54; 16]);
         let session_directory = marker.parent().expect("session directory").to_path_buf();
 
@@ -5641,7 +5671,8 @@ mod b3_tests {
     #[test]
     fn cleanup_leaves_live_and_pinned_sessions_alone() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let (staging, session, marker, _install) =
             sealed(&directory, &lock, options.clone(), [52; 16]);
         let sealed_directory = marker.parent().expect("session directory").to_path_buf();
@@ -5687,7 +5718,8 @@ mod b3_tests {
     #[test]
     fn cross_device_staging_is_refused_at_session_creation() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let staging_root = directory.path().join(STAGING_DIR);
         let shard = StoreOptions::shard_of(&NamespaceId([7; 32]), options.shard_count);
         let shard_directory = directory.path().join("shards").join(format!("{shard:02}"));
@@ -5727,7 +5759,8 @@ mod b3_tests {
     #[test]
     fn same_device_staging_is_admitted_through_the_production_probe() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let staging =
             ProjectionStaging::open(&lock, options, Arc::new(DurabilityCounters::default()))
                 .expect("staging opens");
@@ -5821,7 +5854,8 @@ mod b3_tests {
     #[test]
     fn an_unsealed_session_cannot_be_finalized() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let staging =
             ProjectionStaging::open(&lock, options, Arc::new(DurabilityCounters::default()))
                 .expect("staging opens");
@@ -5842,7 +5876,8 @@ mod b3_tests {
     #[test]
     fn the_recovery_resolver_seam_answers_rather_than_deferring() {
         let directory = TempDir::new().unwrap();
-        let (options, lock) = layout(&directory);
+        let serial = crate::sys::serial();
+        let (options, lock) = layout(&serial, &directory);
         let staging =
             ProjectionStaging::open(&lock, options, Arc::new(DurabilityCounters::default()))
                 .expect("staging opens");

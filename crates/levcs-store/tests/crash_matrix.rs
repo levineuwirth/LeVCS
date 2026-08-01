@@ -365,6 +365,9 @@ fn the_pending_set_is_empty_at_phase_1_exit() {
 /// reason.
 #[test]
 fn the_production_open_builds_the_root_the_wave_b_rows_exercise() {
+    // Held for the whole body, like every driven row: a `StoreEngine::open` is
+    // funnel traffic, and the registries it consults are process-global.
+    let serial = engine_matrix::serial();
     let directory = tempfile::tempdir().expect("tempdir");
     let root = directory.path().join("root");
     let layout = levcs_store::segment::RootLayout::new(&root);
@@ -372,7 +375,7 @@ fn the_production_open_builds_the_root_the_wave_b_rows_exercise() {
 
     // The same options the rows use, because an option set that differs from
     // theirs would assert about a store nobody drives.
-    let engine = match StoreEngine::open(engine_matrix::options(&root, 1)) {
+    let engine = match StoreEngine::open(engine_matrix::options(&serial, &root, 1)) {
         Ok(engine) => engine,
         Err(StoreError::NotImplemented(reason)) => panic!(
             "StoreEngine::open refuses to build an absent root again ({reason}). The Wave \

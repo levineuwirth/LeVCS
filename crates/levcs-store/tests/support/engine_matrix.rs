@@ -78,7 +78,12 @@ use levcs_store::{StoreEngine, ValidatedTransaction};
 /// is confirmed present after, so a future `open` that quietly stopped
 /// initializing would fail here instead of silently returning the harness to
 /// seeding its own store.
-pub fn open_absent_root(root: &Path, shard_count: u16, max_index_runs: u32) -> StoreEngine {
+pub fn open_absent_root(
+    serial: &Serial,
+    root: &Path,
+    shard_count: u16,
+    max_index_runs: u32,
+) -> StoreEngine {
     let layout = RootLayout::new(root);
     assert!(
         !layout.format_path().exists(),
@@ -87,8 +92,13 @@ pub fn open_absent_root(root: &Path, shard_count: u16, max_index_runs: u32) -> S
         root.display()
     );
 
-    let engine = StoreEngine::open(options_with_index_runs(root, shard_count, max_index_runs))
-        .expect("StoreEngine::open initializes an absent root (startup state 1)");
+    let engine = StoreEngine::open(options_with_index_runs(
+        serial,
+        root,
+        shard_count,
+        max_index_runs,
+    ))
+    .expect("StoreEngine::open initializes an absent root (startup state 1)");
 
     assert!(
         layout.format_path().exists(),
@@ -156,11 +166,34 @@ pub const DEFAULT_MAX_INDEX_RUNS: u32 = 64;
 /// eight repository creations consume eight of them.
 pub const CONTENTION_MAX_INDEX_RUNS: u32 = 4096;
 
-pub fn options(root: &Path, shard_count: u16) -> StoreOptions {
-    options_with_index_runs(root, shard_count, DEFAULT_MAX_INDEX_RUNS)
+/// The options a Wave B row runs on, and the token that makes running one safe.
+///
+/// # Why these take a `&Serial`
+///
+/// This binary is `failpoints`-only, so the registries are always real here,
+/// and they are process-global one-shot slots. A `StoreOptions` is the only
+/// way into `StoreEngine::open` and therefore into the funnel, so requiring
+/// the token to *produce* one means a test cannot reach the writer without
+/// holding it — the same construction `engine.rs`'s `options(&serial, ..)`
+/// uses, for the same reason.
+///
+/// Preventive rather than corrective. Nothing in this binary arms a physical
+/// `sys::Fault` today, only failpoints, so the unguarded
+/// `the_production_open_builds_the_root_the_wave_b_rows_exercise` was dormant
+/// and not broken. Dormant is a property of what the file currently arms, not
+/// of the harness: the first physical fault added here would wake it, and it
+/// would wake as an intermittent failure in an unrelated row. The lib test
+/// binary is what that looks like once it has happened.
+pub fn options(serial: &Serial, root: &Path, shard_count: u16) -> StoreOptions {
+    options_with_index_runs(serial, root, shard_count, DEFAULT_MAX_INDEX_RUNS)
 }
 
-pub fn options_with_index_runs(root: &Path, shard_count: u16, max_index_runs: u32) -> StoreOptions {
+pub fn options_with_index_runs(
+    _serial: &Serial,
+    root: &Path,
+    shard_count: u16,
+    max_index_runs: u32,
+) -> StoreOptions {
     let mut options = StoreOptions::new(root);
     options.shard_count = shard_count;
     options.max_index_runs = max_index_runs;
@@ -527,8 +560,18 @@ pub fn disarm(serial: &Serial) {
 /// assertion sits in `segment.rs` against `lock_root`, one level *below* the
 /// entry point a consumer calls. This one is at production altitude, through
 /// `StoreEngine::open` — charter item 8. Nothing else asserts it there.
-pub fn reopen_after_close(root: &Path, shard_count: u16, max_index_runs: u32) -> StoreEngine {
-    match StoreEngine::open(options_with_index_runs(root, shard_count, max_index_runs)) {
+pub fn reopen_after_close(
+    serial: &Serial,
+    root: &Path,
+    shard_count: u16,
+    max_index_runs: u32,
+) -> StoreEngine {
+    match StoreEngine::open(options_with_index_runs(
+        serial,
+        root,
+        shard_count,
+        max_index_runs,
+    )) {
         Ok(engine) => engine,
         Err(StoreError::AlreadyLocked) => panic!(
             "the root lock was still held on the first StoreEngine::open after \
@@ -627,7 +670,7 @@ pub fn drive_submit_row(
     let victim_operation = OperationId([0x22; 16]);
 
     // Built by production, not merely exercised through it.
-    let engine = open_absent_root(&root, 1, DEFAULT_MAX_INDEX_RUNS);
+    let engine = open_absent_root(serial, &root, 1, DEFAULT_MAX_INDEX_RUNS);
 
     let prior = submit(&engine, create_transaction(namespace, 0x11));
     assert!(
@@ -658,7 +701,7 @@ pub fn drive_submit_row(
     disarm(serial);
     drop(engine);
 
-    let reopened = reopen_after_close(&root, 1, DEFAULT_MAX_INDEX_RUNS);
+    let reopened = reopen_after_close(serial, &root, 1, DEFAULT_MAX_INDEX_RUNS);
     let recovered = reopened
         .transaction_status(namespace, victim_operation)
         .expect("status read");
@@ -798,7 +841,7 @@ pub fn drive_root_cas_retry_row(
         .map(|shard| namespace_on_shard(shard, CONTENTION_SHARDS, 0x0CA5_0000 + shard as u64))
         .collect();
 
-    let engine = open_absent_root(&root, CONTENTION_SHARDS, CONTENTION_MAX_INDEX_RUNS);
+    let engine = open_absent_root(serial, &root, CONTENTION_SHARDS, CONTENTION_MAX_INDEX_RUNS);
     for (index, namespace) in namespaces.iter().enumerate() {
         let created = submit_plain(&engine, create_transaction(*namespace, 0x40 + index as u8));
         assert!(
@@ -913,7 +956,7 @@ pub fn drive_root_cas_retry_row(
     disarm(serial);
     drop(engine);
 
-    let reopened = reopen_after_close(&root, CONTENTION_SHARDS, CONTENTION_MAX_INDEX_RUNS);
+    let reopened = reopen_after_close(serial, &root, CONTENTION_SHARDS, CONTENTION_MAX_INDEX_RUNS);
     let recovered = reopened
         .transaction_status(namespace, victim_operation)
         .expect("status read");

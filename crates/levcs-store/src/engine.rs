@@ -4108,11 +4108,13 @@ impl StoreEngine {
 }
 
 #[cfg(test)]
-// `WriterSerial` is `crate::sys::FaultSerial` with the `failpoints` feature and
-// `()` without it, so the token every test binds is a unit value in the default
-// configuration. Binding it anyway is the point: the same test source must take
-// the lock in the configuration where the lock exists.
-#[allow(clippy::let_unit_value)]
+// The token every test binds is `crate::sys::FaultSerial` in both
+// configurations: a real `MutexGuard` over the fault registry with the
+// `failpoints` feature, and a zero-sized value without it. This file used to
+// define its own `WriterSerial = ()` pair for the default build, which worked
+// here and taught every other module that taking the token was a local
+// arrangement rather than something `sys` offered. The shim is gone; `sys` is
+// the single definition.
 mod tests {
     use std::future::Future;
     use std::path::{Path, PathBuf};
@@ -4224,23 +4226,21 @@ mod tests {
     /// registries are one-shot and global, so a test that merely *submits* can
     /// consume a failpoint another test armed. A comment cannot fail a build;
     /// a parameter can.
-    #[cfg(feature = "failpoints")]
-    pub(super) type WriterSerial = crate::sys::FaultSerial;
-    #[cfg(not(feature = "failpoints"))]
-    pub(super) type WriterSerial = ();
-
-    pub(super) fn writer_serial() -> WriterSerial {
-        #[cfg(feature = "failpoints")]
-        {
-            crate::sys::serial()
-        }
-    }
+    ///
+    /// The token is [`crate::sys::FaultSerial`] and it is taken with
+    /// `crate::sys::serial()`, the same line every other module's tests use.
+    /// It used to be a local `WriterSerial` alias with a `()` arm and a local
+    /// `writer_serial()` constructor, and that shim was the reason the pattern
+    /// did not spread: `sys` published nothing to take without `failpoints`, so
+    /// every module that wanted the guard had to invent it, and six modules
+    /// concluded there was nothing to invent.
+    pub(super) use crate::sys::FaultSerial;
 
     fn counters() -> Arc<DurabilityCounters> {
         Arc::new(DurabilityCounters::default())
     }
 
-    pub(super) fn options(_serial: &WriterSerial, root: &Path, shard_count: u16) -> StoreOptions {
+    pub(super) fn options(_serial: &FaultSerial, root: &Path, shard_count: u16) -> StoreOptions {
         let mut options = StoreOptions::new(root);
         options.shard_count = shard_count;
         options.max_group_transactions = 4;
@@ -4261,7 +4261,7 @@ mod tests {
     /// the first call initializes and every later call on the same path is
     /// state 2, which is also what makes the reopen tests below reopens rather
     /// than re-seedings.
-    fn open(serial: &WriterSerial, root: &Path, shard_count: u16) -> StoreEngine {
+    fn open(serial: &FaultSerial, root: &Path, shard_count: u16) -> StoreEngine {
         StoreEngine::open(options(serial, root, shard_count))
             .expect("open initializes an absent root and reopens a formatted one")
     }
@@ -4374,7 +4374,7 @@ mod tests {
     /// ready root is exactly what the single session exists to prevent.
     #[test]
     fn one_retained_session_recovers_every_shard_and_holds_the_root_lock() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = open(&serial, temporary.path(), 4);
 
@@ -4445,7 +4445,7 @@ mod tests {
     /// make a new directory entry durable in the parent.
     #[test]
     fn startup_state_1_initializes_an_absent_root_through_open() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let root = temporary.path().join("not").join("yet").join("a-root");
         assert!(!root.exists());
@@ -4529,7 +4529,7 @@ mod tests {
     /// it, and it fails with a number rather than an absence.
     #[test]
     fn startup_state_1_fences_one_directory_entry_per_created_ancestor() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
 
         // One new entry: the root itself, inside an existing directory.
@@ -4562,7 +4562,7 @@ mod tests {
     /// who created the directory entry, and required to reach the same place.
     #[test]
     fn startup_state_1_initializes_an_existing_empty_root() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         assert_eq!(tree_image(temporary.path()), Vec::new());
 
@@ -4582,7 +4582,7 @@ mod tests {
     /// unrecognized would wedge a root with no bytes to lose.
     #[test]
     fn startup_state_1_treats_a_root_holding_only_lock_as_empty() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let layout = RootLayout::new(temporary.path());
         drop(segment::lock_root(&layout).expect("probing the root creates LOCK"));
@@ -4606,7 +4606,7 @@ mod tests {
     /// exists to close.
     #[test]
     fn startup_state_1_does_not_initialize_a_root_another_process_holds() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let layout = RootLayout::new(temporary.path());
         let held = segment::lock_root(&layout).expect("take the root lock first");
@@ -4645,7 +4645,7 @@ mod tests {
     /// writes the marker at the moment this image claims it does.
     #[test]
     fn startup_state_1_resumes_an_interrupted_initialization() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let root = temporary.path().join("interrupted");
 
@@ -4691,7 +4691,7 @@ mod tests {
     /// byte-identical**.
     #[test]
     fn an_unrecognized_layout_is_never_mistaken_for_an_interrupted_initialization() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let refuse = |label: &str, root: &Path| {
             let before = tree_image(root);
             match StoreEngine::open(options(&serial, root, 1)) {
@@ -4778,7 +4778,7 @@ mod tests {
     /// comment.
     #[test]
     fn a_foreign_entry_at_the_initializing_staging_name_is_refused_and_left_intact() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let refuse = |label: &str, root: &Path| {
             let before = tree_image(root);
             match StoreEngine::open(options(&serial, root, 1)) {
@@ -4880,7 +4880,7 @@ mod tests {
     /// it fails with `EEXIST` on a symlink whether or not the link resolves.
     #[test]
     fn a_symlink_at_the_initializing_staging_name_never_truncates_its_target() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
 
         let outside = tempfile::tempdir().expect("tempdir");
         let victim = outside.path().join("payroll.db");
@@ -4933,7 +4933,7 @@ mod tests {
     /// Before the fix that difference was zero.
     #[test]
     fn a_whole_temporary_marker_is_adopted_rather_than_rewritten() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
 
         // The control: the same initialization with nothing staged.
@@ -4999,7 +4999,7 @@ mod tests {
     /// are what hold the opens themselves.
     #[test]
     fn a_symlink_at_lock_or_format_tmp_is_refused_before_anything_opens_it() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let outside = tempfile::tempdir().expect("tempdir");
 
         // `LOCK`, pointing at a name that does not exist. `create(true)` through
@@ -5057,7 +5057,7 @@ mod tests {
     #[cfg(feature = "failpoints")]
     #[test]
     fn an_interrupted_open_leaves_a_marker_the_next_open_resumes_from() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
 
         crate::sys::arm(&serial, crate::sys::Fault::DirSyncEio);
@@ -5097,7 +5097,7 @@ mod tests {
     /// from the tree looking unchanged.
     #[test]
     fn startup_state_2_opens_a_formatted_root_without_reinitializing_it() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let root = temporary.path().join("root");
 
@@ -5126,7 +5126,7 @@ mod tests {
     /// destroyed this guarantee before the refusal is reached.
     #[test]
     fn startup_states_3_and_4_are_refused_by_name_and_leave_the_root_byte_identical() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
 
         // State 3's shape: the legacy instance signature, `<64-hex>/.levcs/`.
         let legacy = tempfile::tempdir().expect("tempdir");
@@ -5170,7 +5170,7 @@ mod tests {
     /// `initialize_root` to build a fresh tree over a populated root.
     #[test]
     fn a_corrupt_format_is_refused_rather_than_reinitialized_over() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         drop(StoreEngine::open(options(&serial, temporary.path(), 1)).expect("state 1"));
 
@@ -5243,7 +5243,7 @@ mod tests {
     fn the_engine_and_the_drive_seam_recover_one_crash_image_identically() {
         use crate::drive::{ShardDrive, DRIVE_PREALLOCATE_BYTES};
 
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x9c; 32]);
 
@@ -5399,7 +5399,7 @@ mod tests {
     /// open of an absent path creates nothing — not even the directory.
     #[test]
     fn a_configuration_error_refuses_before_startup_state_1_creates_anything() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let root = temporary.path().join("never-created");
 
@@ -5414,7 +5414,7 @@ mod tests {
 
     #[test]
     fn a_configured_shard_count_that_disagrees_with_format_is_refused() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         // The topology is frozen by the *production* initialization, so the
         // mismatch is between two consumer-visible opens of one path rather
@@ -5430,7 +5430,7 @@ mod tests {
 
     #[test]
     fn opening_without_a_signer_is_refused_rather_than_deferred_to_the_first_submit() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         drop(open(&serial, temporary.path(), 1));
         let mut without = options(&serial, temporary.path(), 1);
@@ -5447,7 +5447,7 @@ mod tests {
 
     #[test]
     fn a_committed_transaction_survives_close_and_reopen_through_recovery() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x20; 32]);
         let blob = ObjectId([0x77; 32]);
@@ -5534,7 +5534,7 @@ mod tests {
     /// and verifiable against nothing, which no later recovery could detect.
     #[test]
     fn the_appended_frame_is_signed_over_the_digest_the_frozen_verifier_checks() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x30; 32]);
         {
@@ -5669,7 +5669,7 @@ mod tests {
     /// a transaction that could no longer be withdrawn.
     #[test]
     fn the_committed_event_takes_its_actor_from_the_evidence_not_from_the_signer() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x31; 32]);
         {
@@ -5698,7 +5698,7 @@ mod tests {
     /// happen to sit further down.
     #[test]
     fn configured_per_transaction_ceilings_are_enforced_at_submit() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x32; 32]);
         let mut configured = options(&serial, temporary.path(), 1);
@@ -5789,7 +5789,7 @@ mod tests {
     /// one behind on the way up and never returns to zero on the way down.
     #[test]
     fn status_occupancy_reports_the_root_that_was_published() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x33; 32]);
         let engine = open(&serial, temporary.path(), 1);
@@ -5816,7 +5816,7 @@ mod tests {
     /// property is checked against every receipt from both shards.
     #[test]
     fn concurrent_publication_from_two_shards_re_merges_and_never_loses_an_update() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let mut configured = options(&serial, temporary.path(), 2);
         configured.max_group_transactions = 2;
@@ -5902,7 +5902,7 @@ mod tests {
     #[test]
     fn a_contended_root_cas_re_merges_against_the_newer_root() {
         let probe_serial = probe::serial();
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x71; 32]);
         // The competing subtree names the shard this namespace does *not*
@@ -6070,7 +6070,7 @@ mod tests {
     #[test]
     fn a_member_that_crosses_its_deadline_before_the_mark_appends_nothing() {
         for expiring in 0u8..3 {
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0x60 + expiring; 32]);
             let mut configured = options(&serial, temporary.path(), 1);
@@ -6148,7 +6148,7 @@ mod tests {
 
     #[test]
     fn a_repository_create_binds_its_genesis_permanently() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x40; 32]);
         let engine = open(&serial, temporary.path(), 1);
@@ -6166,7 +6166,7 @@ mod tests {
     /// `submit` rather than through the ref map it updates.
     #[test]
     fn exactly_one_writer_wins_a_contested_typed_ref() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x50; 32]);
         let engine = open(&serial, temporary.path(), 1);
@@ -6234,7 +6234,7 @@ mod tests {
     fn group_formation_bounds_are_observed_as_fences_on_the_device() {
         // (a) the transaction bound: eight concurrent submissions with a
         //     ceiling of four close exactly two groups.
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x70; 32]);
         let mut configured = options(&serial, temporary.path(), 1);
@@ -6262,7 +6262,7 @@ mod tests {
 
     #[test]
     fn a_group_is_also_closed_by_its_byte_ceiling() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x80; 32]);
         let mut configured = options(&serial, temporary.path(), 1);
@@ -6330,7 +6330,7 @@ mod tests {
     fn the_committed_root_is_published_before_the_status_entry_is_removed() {
         let probe_serial = probe::serial();
         let observations = Arc::new(Mutex::new(Vec::new()));
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0xa0; 32]);
         let recorded = Arc::clone(&observations);
@@ -6379,7 +6379,7 @@ mod tests {
     /// the manufactured-`Unknown` race step 8 exists to close.
     #[test]
     fn a_status_reader_never_regresses_to_unknown_once_an_operation_is_visible() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0xc0; 32]);
         let engine = open(&serial, temporary.path(), 1);
@@ -6456,7 +6456,7 @@ mod tests {
             assert!(expectation.acknowledgment_allowed);
             assert_eq!(expectation.immediate_status, ImmediateStatus::Committed);
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0xd0; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6498,7 +6498,7 @@ mod tests {
             assert!(expectation.acknowledgment_allowed);
             assert_eq!(expectation.immediate_status, ImmediateStatus::Committed);
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0xe0; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6531,7 +6531,7 @@ mod tests {
             assert!(!expectation.later_append_allowed_before_recovery);
             assert_eq!(expectation.immediate_status, ImmediateStatus::Resolving);
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0xf0; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6574,7 +6574,7 @@ mod tests {
         /// from a store that hung.
         #[test]
         fn a_writer_panic_inside_the_window_resolves_its_callers_rather_than_hanging() {
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let expectation = expectation(Failpoint::DuringCommittedRootBuild);
             assert!(expectation.shard_poisoned);
             assert_eq!(expectation.immediate_status, ImmediateStatus::Resolving);
@@ -6635,7 +6635,7 @@ mod tests {
                 ImmediateStatus::DefinitiveAbsent
             );
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0x1b; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6695,7 +6695,7 @@ mod tests {
         /// change.
         #[test]
         fn a_request_that_overflows_a_publishing_group_is_not_reported_as_its_member() {
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0x1e; 32]);
             let mut configured = options(&serial, temporary.path(), 1);
@@ -6811,7 +6811,7 @@ mod tests {
             assert!(expectation.later_append_allowed_before_recovery);
             assert_eq!(expectation.immediate_status, ImmediateStatus::Committed);
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0x1f; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6860,7 +6860,7 @@ mod tests {
                 ImmediateStatus::DefinitiveAbsent
             );
 
-            let serial = writer_serial();
+            let serial = crate::sys::serial();
             let temporary = tempfile::tempdir().expect("tempdir");
             let namespace = NamespaceId([0x18; 32]);
             let engine = open(&serial, temporary.path(), 1);
@@ -6902,7 +6902,7 @@ mod tests {
     /// reports moves underneath it.
     #[test]
     fn a_snapshot_is_pinned_to_the_publication_it_captured() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = open(&serial, temporary.path(), 1);
         let namespace = NamespaceId([0xd1; 32]);
@@ -6951,7 +6951,7 @@ mod tests {
     /// content-addressed index that forgot its namespace would answer both.
     #[test]
     fn identical_bytes_in_another_repository_are_not_readable_here() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = open(&serial, temporary.path(), 1);
         let mine = NamespaceId([0xe1; 32]);
@@ -7012,7 +7012,7 @@ mod tests {
     /// a lifecycle state, which is what makes it a `StoreError` at all.
     #[test]
     fn an_unbound_repository_has_no_snapshot() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = open(&serial, temporary.path(), 1);
 
@@ -7044,7 +7044,7 @@ mod tests {
     /// KiB satisfies invariance and still copies. Hence both.
     #[test]
     fn snapshot_allocates_nothing_and_does_not_grow_with_the_index() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let namespace = NamespaceId([0xc7; 32]);
 
         let sparse_root = tempfile::tempdir().expect("tempdir");
@@ -7151,7 +7151,7 @@ mod tests {
     /// exercises a path no caller can take.
     #[test]
     fn a_bound_repository_stays_readable_in_every_lifecycle() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = open(&serial, temporary.path(), 1);
         let namespace = NamespaceId([0xb1; 32]);
@@ -7237,7 +7237,7 @@ mod index_maintenance_tests {
     /// crossing it is `DeltaPressure::SealRequired`. One object per transaction
     /// means one entry per group, so the ceiling is also the layer count that
     /// crosses it.
-    fn sealing_options(serial: &WriterSerial, root: &Path, entries: u64) -> StoreOptions {
+    fn sealing_options(serial: &FaultSerial, root: &Path, entries: u64) -> StoreOptions {
         let mut options = options(serial, root, 1);
         options.max_active_index_entries = entries;
         // Sequential submits must each close their own group, or "three groups"
@@ -7434,7 +7434,7 @@ mod index_maintenance_tests {
     /// `active/`.
     #[test]
     fn crossing_seal_required_seals_before_admitting_more_work() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = StoreEngine::open(sealing_options(&serial, temporary.path(), 3))
             .expect("open a fresh root");
@@ -7478,7 +7478,7 @@ mod index_maintenance_tests {
     /// Sealing is only correct if the run answers what the layers answered.
     #[test]
     fn a_sealed_run_answers_every_covered_object_before_and_after_reopen() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x42; 32]);
         let configure = || {
@@ -7545,7 +7545,7 @@ mod index_maintenance_tests {
     /// A run that reached the device but never a manifest is not a run.
     #[test]
     fn a_run_no_manifest_names_is_ignored_on_reopen() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x43; 32]);
         {
@@ -7795,7 +7795,7 @@ mod index_maintenance_tests {
     /// run consumer and would not be masked.
     #[test]
     fn an_orphan_holding_a_published_runs_identity_reclaims_it() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4A; 32]);
         let configure = || {
@@ -7835,7 +7835,7 @@ mod index_maintenance_tests {
     /// than refuses, on the resumed path exactly as on the fresh one.
     #[test]
     fn a_resumed_fallback_reclaims_on_the_identity_it_resumes() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4C; 32]);
         let configure = || {
@@ -7881,7 +7881,7 @@ mod index_maintenance_tests {
     /// as an off-by-one.
     #[test]
     fn a_surviving_journal_keeps_an_identity_the_next_open_can_derive() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4E; 32]);
         let configure = || {
@@ -7948,7 +7948,7 @@ mod index_maintenance_tests {
     /// refused.
     #[test]
     fn a_run_naming_more_than_the_displaced_identity_is_refused_not_discarded() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4F; 32]);
         let configure = || {
@@ -8019,7 +8019,7 @@ mod index_maintenance_tests {
     /// through the segment the resumed seal installs.
     #[test]
     fn a_resumed_seal_at_the_frames_own_identity_still_opens() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4D; 32]);
         let configure = || {
@@ -8056,7 +8056,7 @@ mod index_maintenance_tests {
     /// refusing here would turn a recoverable root into an outage.
     #[test]
     fn an_orphan_holding_no_published_identity_still_opens() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4B; 32]);
         let mut objects = vec![genesis_object().id];
@@ -8102,7 +8102,7 @@ mod index_maintenance_tests {
     /// lookup while proving nothing about the run.
     #[test]
     fn a_checkpoint_keeps_every_object_resolvable_through_a_reopen() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x51; 32]);
         let configure = || {
@@ -8191,7 +8191,7 @@ mod index_maintenance_tests {
     /// sequence 0 would then collide with it.
     #[test]
     fn an_empty_shard_is_skipped_rather_than_checkpointed_at_sequence_zero() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let engine = StoreEngine::open(sealing_options(&serial, temporary.path(), 4_000_000))
             .expect("open a fresh root");
@@ -8215,7 +8215,7 @@ mod index_maintenance_tests {
     /// frame means no new durable state to record.
     #[test]
     fn checkpointing_again_with_no_new_work_reuses_rather_than_collides() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x52; 32]);
         let engine = StoreEngine::open(sealing_options(&serial, temporary.path(), 4_000_000))
@@ -8259,7 +8259,7 @@ mod index_maintenance_tests {
     /// the catalog, refs and receipts are read back through the public API.
     #[test]
     fn a_checkpoint_naming_other_state_is_refused_and_costs_nothing() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x53; 32]);
         let configure = || sealing_options(&serial, temporary.path(), 4_000_000);
@@ -8348,7 +8348,7 @@ mod index_maintenance_tests {
     /// transaction with `observed: 4, allowed: 3`.
     #[test]
     fn a_checkpoint_relieves_the_replay_ceiling_it_advances_past() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x55; 32]);
         let engine = StoreEngine::open(sealing_options(&serial, temporary.path(), 3))
@@ -8378,7 +8378,7 @@ mod index_maintenance_tests {
     /// cancel against here, so the count must come from the checkpoint itself.
     #[test]
     fn replay_accounting_keeps_a_namespace_the_checkpoint_never_saw() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let below = NamespaceId([0x57; 32]);
         let above = NamespaceId([0x58; 32]);
@@ -8434,7 +8434,7 @@ mod index_maintenance_tests {
     /// space — alive for the life of the process while the directory showed two.
     #[test]
     fn a_checkpoints_pins_are_the_rows_its_manifest_keeps() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x56; 32]);
         let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
@@ -8490,7 +8490,7 @@ mod index_maintenance_tests {
     #[cfg(feature = "failpoints")]
     #[test]
     fn a_checkpoint_stranded_by_a_crash_is_replaced_after_recovery() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x59; 32]);
         let configure = || sealing_options(&serial, temporary.path(), 2);
@@ -8744,6 +8744,12 @@ mod index_maintenance_tests {
     /// checkpoint. The funnel refuses the open instead.
     #[test]
     fn a_checkpoint_will_not_be_built_through_a_symlink() {
+        // The only test in this module that reaches `checkpoint::install`
+        // without the token. The symlink is refused at the `O_NOFOLLOW` open,
+        // before any fault-taking site, so it does not fire today — which makes
+        // it a uniformity defect rather than a live one, and exactly the kind
+        // that becomes live when the refusal moves or a case is added below it.
+        let _serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let directory = temporary.path().join("checkpoints");
         std::fs::create_dir_all(&directory).expect("checkpoints/");
@@ -8799,7 +8805,7 @@ mod index_maintenance_tests {
             }
         }
 
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x54; 32]);
         let configure = || {
@@ -8868,7 +8874,7 @@ mod index_maintenance_tests {
     /// The discard is scoped to the shard that sealed.
     #[test]
     fn only_the_sealing_shards_layers_are_discarded() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespaces = two_shards();
         let (sealing_shard, sealing_namespace) = namespaces[0];
@@ -8924,7 +8930,7 @@ mod index_maintenance_tests {
     /// shard stays usable.
     #[test]
     fn the_run_ceilings_are_enforced_rather_than_raised() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
         options.max_index_runs = 1;
@@ -8968,7 +8974,7 @@ mod index_maintenance_tests {
     /// a store must never be unable to read back what it accepted.
     #[test]
     fn admission_projects_the_incoming_transaction_into_the_replay_ceiling() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x46; 32]);
         {
@@ -9004,7 +9010,7 @@ mod index_maintenance_tests {
     /// there.
     #[test]
     fn admission_projects_the_open_group_into_the_replay_ceiling() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x47; 32]);
         let mut options = sealing_options(&serial, temporary.path(), 3);
@@ -9043,7 +9049,7 @@ mod index_maintenance_tests {
     /// could not reopen.
     #[test]
     fn an_emptied_backlog_does_not_reopen_the_replay_ceiling() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x4A; 32]);
         // Fan-out room to spare, so the seal is driven purely by entry pressure
@@ -9092,7 +9098,7 @@ mod index_maintenance_tests {
     /// which refuses on either.
     #[test]
     fn admission_projects_the_replay_byte_ceiling() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x48; 32]);
         let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
@@ -9132,7 +9138,7 @@ mod index_maintenance_tests {
     /// is what a checkpoint reading through the run would do.
     #[test]
     fn a_recovered_runs_locations_still_resolve_to_a_pinned_source() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespace = NamespaceId([0x49; 32]);
         let configure = || {
@@ -9185,7 +9191,7 @@ mod index_maintenance_tests {
     /// P2: the run ceilings are per shard, as recovery enforces them.
     #[test]
     fn the_run_ceilings_are_counted_per_shard() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let namespaces = two_shards();
         let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
@@ -9221,7 +9227,7 @@ mod index_maintenance_tests {
     #[cfg(feature = "failpoints")]
     #[test]
     fn a_failed_seal_never_lets_the_writer_continue() {
-        let serial = writer_serial();
+        let serial = crate::sys::serial();
         let temporary = tempfile::tempdir().expect("tempdir");
         let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
         options.max_index_runs = 1;

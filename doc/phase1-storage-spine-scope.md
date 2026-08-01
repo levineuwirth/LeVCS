@@ -1259,6 +1259,41 @@ distinguishes these two diagnoses. That is the same requirement as the emitter's
 incomplete-accounting refusal in §6.6 — a failure the harness cannot account for must be
 reported as itself, not compressed into a symptom.
 
+### 5.2 Phase 1 test reliability — open, and separate from the fault-registry sweep
+
+Recorded because a gate that passes on rerun is not a characterized gate, and because §7's exit
+criteria are read off gate runs. **This does not qualify any store result below**; every failure so
+far has been in a crate the storage stack does not touch.
+
+**Observed twice, neither reproduced.** A single test in `levcs-instance` (`force_push`) failed once
+and then passed eight standalone runs and a full gate. Later, a single test in `levcs-cli --test
+merge` failed once — 12 passed, 1 failed — and then passed ten consecutive standalone runs and two
+full gates. Both crates are untouched by the storage work in flight at the time. Two independent
+one-off failures, in two different crates, outside the code being changed, is a pattern rather than
+two unrelated shrugs.
+
+**Requirements before anything is concluded, in order.**
+
+1. **Preserve the failing test name and full output on the first failure.** Neither occurrence has a
+   captured name, and in the `merge` case the cause was the *invocation*: the gate's output was piped
+   through `tail`, so everything above the summary line was discarded before it could be read. A
+   gate run whose output is not retained in full cannot produce evidence, and a second unreproduced
+   failure with no artifact is worth nearly nothing. Retain the whole log — `tee` at minimum, and
+   preferably have the gate persist one itself.
+2. **Investigate shared temp paths and parallel execution.** Cargo runs a binary's tests on multiple
+   threads; a fixture that derives a path from something not unique per test, or that assumes it owns
+   a directory, produces exactly this signature — rare, unreproducible in isolation, and confined to
+   whichever binary happens to be scheduled densely.
+3. **No retries until 1 and 2 are done.** A retry converts a reproducible-in-principle defect into a
+   permanently invisible one, and this is a repository whose exit criteria are stated as counts of
+   failures. Adding one before the cause is known would make §7 unfalsifiable.
+
+**Kept separate from the `faults::serial()` sweep**, which is its own follow-up. Both sit under test
+isolation, but they are different mechanisms with different fixes: the sweep concerns a
+process-global fault registry inside `levcs-store`'s own test binaries, where the hazard is a fault
+armed by one test firing inside another. Nothing yet connects that mechanism to these two failures,
+and merging the two would let a fix for one be mistaken for a fix for the other.
+
 ## 6. Wave B work packages
 
 ### 6.0 Preconditions

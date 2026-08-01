@@ -553,6 +553,15 @@ fn a_symlink_planted_at_the_manifest_temp_is_refused_and_never_written_through()
 /// Injected at the fence rather than argued from the source: with the fence
 /// failing, the final name must not exist, which is only possible if the fence
 /// precedes the rename.
+///
+/// **Non-discriminating for the manifest-temp repair, deliberately kept.** This
+/// passes against the unrepaired `install_manifest` too, which fenced a
+/// surviving temp by reopening it and calling `fdatasync`. It is an ordering
+/// invariant the rewrite must not regress — not evidence that the rewrite was
+/// made. The three regressions that *are* that evidence are the ones above,
+/// each of which fails without the repair with
+/// `manifest temp for generation 1 contains different bytes`. Anyone citing
+/// this test as proof of the repair is citing the wrong one.
 #[test]
 fn a_rewritten_manifest_temp_is_fenced_before_the_rename_publishes_it() {
     let serial = faults::serial();

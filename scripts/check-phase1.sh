@@ -11,6 +11,52 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# Retain the whole transcript, whatever the caller does with stdout.
+#
+# Scope section 5.2. Two single-test failures have been observed and neither
+# could be investigated, because the run's output was consumed by an outer
+# pipeline -- `check-phase1.sh | tail -3` -- and everything above the summary
+# line was gone before anyone read it. A gate whose evidence depends on how it
+# was invoked produces no evidence at all on the run that matters, which is
+# always the first one. `tee` here is inside the gate, so an outer `| tail`,
+# `| grep`, or a CI step that captures only the last lines still leaves the
+# full log on disk.
+#
+# The re-exec is what makes that true for *every* command below, including the
+# ones that write to stderr and the ones inside check-phase0.sh, without
+# threading redirection through each of them. `PHASE1_GATE_LOG` marks the inner
+# run so it does not recurse.
+if [ -z "${PHASE1_GATE_LOG:-}" ]; then
+  gate_log_dir="target/phase1-gate"
+  mkdir -p "$gate_log_dir"
+  # Under target/, which is gitignored: this is evidence, not a build artifact
+  # anyone should commit, and it must survive `git clean -fd` no better than
+  # the build does.
+  gate_log="$gate_log_dir/$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+  export PHASE1_GATE_LOG="$gate_log"
+
+  echo "gate transcript: $gate_log"
+  set +e
+  bash "${BASH_SOURCE[0]}" "$@" 2>&1 | tee "$gate_log"
+  gate_status=${PIPESTATUS[0]}
+  set -e
+
+  if [ "$gate_status" -ne 0 ]; then
+    # Name the failing tests. A summary line is what both lost failures left
+    # behind, and "12 passed; 1 failed" identifies nothing.
+    echo
+    echo "== gate failed; full transcript retained at $gate_log =="
+    if grep -qE '^(test .* FAILED|failures:)' "$gate_log"; then
+      echo "-- failing tests --"
+      grep -E '^test .* FAILED' "$gate_log" | sort -u
+    fi
+    echo "-- first failure detail --"
+    sed -n '/^---- .* stdout ----/,$p' "$gate_log" | head -40
+    echo "-- (full log above path) --"
+  fi
+  exit "$gate_status"
+fi
+
 echo "== Phase 0 freeze =="
 bash scripts/check-phase0.sh
 

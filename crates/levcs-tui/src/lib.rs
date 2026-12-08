@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! levcs-tui: merge-review TUI per §6.7.
+//! levcs-tui: merge-review TUI.
 //!
 //! Architecture:
 //!   * `state` — pure state machine (no terminal I/O), unit tested.
@@ -382,7 +382,7 @@ fn draw_status(frame: &mut ratatui::Frame, area: Rect, state: &ReviewState) {
     let line1 = if state.read_only {
         // Explain mode shows the handler that produced the file's
         // outcome plus any engine notes — that's the whole point of
-        // stepping through auto-resolutions per §6.7.
+        // stepping through auto-resolutions.
         let handler = file.map(|f| f.handler.as_str()).unwrap_or("");
         let notes = file.map(|f| f.notes.as_str()).unwrap_or("");
         if notes.is_empty() {
@@ -414,7 +414,7 @@ fn draw_status(frame: &mut ratatui::Frame, area: Rect, state: &ReviewState) {
 
 /// Build a non-interactive textual summary of structured conflicts.
 /// Useful when the caller invokes `levcs merge --explain` or wants
-/// to drive the JSON reporter described in §6.7.
+/// to drive the JSON reporter (`levcs merge --format json`).
 pub fn summarize(regions: &[ConflictRegion]) -> String {
     let mut s = String::new();
     for r in regions {

@@ -244,9 +244,9 @@ pub fn merge_value(
             (Value::Object(merged), conflicts)
         }
         (Value::Array(_b), Value::Array(o), Value::Array(t)) => {
-            // Concatenate ours then theirs additions, preserving the spec's
-            // "independent additions are merged" guidance for primitive
-            // arrays (with deduplication).
+            // Concatenate ours then theirs additions, so that independent
+            // additions to a primitive array are merged (with
+            // deduplication).
             let mut merged: Vec<Value> = o.clone();
             for v in t {
                 if !merged.contains(v) {

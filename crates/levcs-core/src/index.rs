@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Index file at `.levcs/index`. Format from §2.5.
+//! Index file at `.levcs/index` (`doc/format.md`, "Repository on disk").
 //!
 //! magic       4 bytes   "LVIX"
 //! version     4 bytes   format version (1)

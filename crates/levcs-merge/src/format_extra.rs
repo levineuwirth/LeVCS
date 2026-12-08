@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Format handlers that round out §6.3.1: YAML, Markdown, prose, XML.
+//! The remaining format handlers: YAML, Markdown, prose, XML.
 //!
 //! YAML reuses the same recursive value merge as the JSON handler, parsing
 //! each side via `serde_norway::Value` and bridging through `serde_json::Value`.
@@ -16,9 +16,8 @@
 //! Prose is paragraph-aware: paragraphs separated by blank lines are merged
 //! as identity-keyed blocks (paragraph text is its own key, so identical
 //! paragraphs deduplicate; modified paragraphs that diverge become
-//! conflicts). The spec describes a CRDT representation; this implementation
-//! approximates that with a paragraph-level three-way merge — sufficient for
-//! prose text where paragraph reordering is rare.
+//! conflicts). This is a paragraph-level three-way merge, not a CRDT —
+//! sufficient for prose text where paragraph reordering is rare.
 //!
 //! XML treats each element as a structural node and merges children
 //! recursively. Whitespace-only text nodes are not significant. Element

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Instance merge-policy enforcement on push (§6.6.4).
+//! Instance merge-policy enforcement on push.
 //!
 //! Each test boots an in-process instance, init's a repo via the client,
 //! then pushes a hand-built commit. The interesting axis is whether that

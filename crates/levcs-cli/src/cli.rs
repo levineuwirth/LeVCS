@@ -215,8 +215,8 @@ pub struct MergeArgs {
     #[arg(long = "no-auto")]
     pub no_auto: bool,
     /// Output format. `text` (default) emits human-readable lines on
-    /// stderr/stdout. `json` emits one structured JSON object on stdout
-    /// per §6.7 — useful for scripting and CI.
+    /// stderr/stdout. `json` emits one structured JSON object on stdout,
+    /// useful for scripting and CI.
     #[arg(long = "format", default_value = "text")]
     pub format: String,
     #[arg(long)]
@@ -289,7 +289,7 @@ pub struct GcArgs {
     /// Grace period in days. Loose objects modified within this window
     /// are kept regardless of reachability — they may belong to an
     /// in-progress operation that has written the object but hasn't
-    /// linked it from any ref yet (§4.2.2). Default 14 days.
+    /// linked it from any ref yet. Default 14 days.
     #[arg(long = "grace-days", default_value = "14")]
     pub grace_days: u64,
 }

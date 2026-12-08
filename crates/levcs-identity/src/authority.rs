@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authority objects per the v1.1 trust-root revision §3.3.
+//! Authority objects.
+//!
+//! What an authority is (genesis, successor, members, roles) is defined by
+//! the Terms of `doc/authority-semantics.md`, and the rules over it are
+//! checked against the executable specification in `authority-spec/`.
+//! Neither covers the bytes: that model has no encoding ("What the model
+//! leaves out" in `authority-spec/README.md`). The encoding is defined by
+//! `encode_body` and `decode_body` in this file, and written down in
+//! `doc/format.md`, "Authority".
 //!
 //! The wire form is a deterministic binary encoding; TOML is used as a
 //! human-editable surface only. Both directions are implemented.
@@ -82,8 +90,8 @@ pub struct PolicyEntry {
     pub value: Vec<u8>,
 }
 
-/// In-memory authority body. Keys/values follow §3.3.1 sort orders before
-/// serialization.
+/// In-memory authority body. Before serialization `normalize` sorts members
+/// by key bytes and policy entries by key bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityBody {
     pub schema_version: u16,
@@ -201,7 +209,8 @@ impl AuthorityBody {
         Ok(SignedObject::new(ObjectType::Authority, self.encode()?))
     }
 
-    /// Compute and assign repo_id for a genesis authority object. Per §3.3.3:
+    /// Compute and assign repo_id for a genesis authority object, as the Terms
+    /// of `doc/authority-semantics.md` define it:
     /// `repo_id = BLAKE3(body with repo_id=0)`.
     pub fn assign_genesis_repo_id(&mut self) -> Result<()> {
         if !self.previous_authority.is_zero() {
@@ -387,7 +396,8 @@ fn decode_body(bytes: &[u8]) -> Result<AuthorityBody> {
 }
 
 // ---------------------------------------------------------------------------
-// TOML surface (§3.3.2). Implementations MUST NOT hash this representation.
+// TOML surface. Nothing hashes this representation: ids, `repo_id` and
+// signatures are all over the binary encoding above.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

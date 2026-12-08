@@ -246,8 +246,8 @@ forest, since the forest's whole point is that no node has a thousand parents. N
 principle. The proposal's list of deterministic inputs — cascade success, handler used,
 syntax validity, type checking, test deltas, same-symbol edits, interface changes — is
 computable from artifacts the plan already produces or could produce cheaply. Keeping the
-AI boundary at "proposes and explains, never decides or signs" matches the original
-specification's instinct and should be written into whatever phase owns this.
+AI boundary at "proposes and explains, never decides or signs" is the right one and
+should be written into whatever phase owns this.
 
 ## 5. Sequencing risk
 

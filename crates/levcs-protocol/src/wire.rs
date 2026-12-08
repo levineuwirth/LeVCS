@@ -17,7 +17,7 @@ pub struct InfoResponse {
     #[serde(default)]
     pub releases: BTreeMap<String, String>,
     /// True when this instance is mirroring the repository from another
-    /// instance rather than serving as its source of truth (§5.6). When
+    /// instance rather than serving as its source of truth. When
     /// true, clients should consider this instance read-only by default
     /// and direct pushes to `mirror_source` instead.
     #[serde(default)]
@@ -27,7 +27,7 @@ pub struct InfoResponse {
     pub mirror_source: Option<String>,
     /// Mirror replication mode when `is_mirror` is true: "full" (all
     /// objects) or "release" (releases + their reachable trees and blobs
-    /// + authority history). See §4.3 / §5.6.
+    /// + authority history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_mode: Option<String>,
 }
@@ -91,7 +91,7 @@ pub struct PushManifest {
     pub timestamp: i64,
     /// `true` iff the client wants to push a non-fast-forward update.
     /// The instance still verifies that the pusher has maintainer or
-    /// owner role before honouring it (§5.4(e), §7.3.2). Default `false`
+    /// owner role before honouring it. Default `false`
     /// for backward compatibility with manifests written before this
     /// field existed.
     #[serde(default)]

@@ -10,8 +10,11 @@ use levcs_core::object::ObjectType;
 use levcs_core::{EntryType, FileMode, ObjectId, Repository, Tree, TreeEntry};
 
 /// Return a new tree ID with the path `.levcs/authority` set to point at the
-/// (already-stored) new authority object. Per the v1.1 trust-root revision
-/// §3.4.1, the entry's hash equals the authority object's hash.
+/// (already-stored) new authority object (`doc/format.md`, "Tree"). The entry
+/// is typed `Blob`, and its hash is the authority object's own id, not the id
+/// of a blob holding it. `locate_new_authority` in `levcs-identity` takes the
+/// entry's hash as the authority's id, and it is the one `Blob` entry
+/// `verify_history` lets name an authority.
 ///
 /// `parent_tree_id` is the tree to mirror (e.g., HEAD's tree, or the source
 /// commit's tree for a fork). If it is `ZERO_ID`, an empty tree is used.
@@ -57,7 +60,7 @@ pub fn put_authority_in_tree(
 }
 
 /// Return a new tree ID with the path `.levcs/merge-record` set to a blob
-/// containing the merge metadata TOML (§6.5). Mirrors `put_authority_in_tree`
+/// containing the merge metadata TOML. Mirrors `put_authority_in_tree`
 /// but wraps the bytes in a `Blob` since merge-record is ordinary file
 /// content.
 pub fn put_merge_record_in_tree(

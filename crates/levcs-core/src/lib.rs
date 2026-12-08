@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! levcs-core: object model, hashing, and content-addressed object store
-//! for the LeVCS specification (v1.1 trust-root revision).
+//! levcs-core: object model, hashing, and content-addressed object store.
+//!
+//! The object and repository formats are written down in `doc/format.md`.
+//! The code here is their definition: where the two disagree, the document
+//! is wrong.
 
 pub mod blob;
 pub mod commit;

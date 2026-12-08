@@ -431,7 +431,7 @@ levcs merge --abort
 or, when there is none, the merge HEAD records, with the handler each file
 went to. `--no-auto` merges nothing automatically: every file the merged
 branch changed is left as a conflict to resolve by hand. `--format json` emits
-one structured object per §6.7 for scripting.
+one structured object for scripting.
 
 Which handler merges a file is set in `.levcs/merge.toml`. Without it,
 every file merges textually. Rules are tried in order, and the first glob
@@ -653,8 +653,9 @@ durable storage and end-to-end publication.
   [Phase 1 storage evidence](doc/phase1-storage-spine-scope.md#7-phase-1-exit-criteria-and-evidence).
 - **[`deploy/README.md`](deploy/README.md)** — Comprehensive VPS
   deployment walkthrough.
-- **`spec/`** — The protocol specification and trust-root revision.
-  Currently kept private; ask the maintainer for a copy.
+- **[`doc/format.md`](doc/format.md)** — The bytes of the five object
+  types and the files a repository keeps under `.levcs/`, written down
+  from the code.
 
 ---
 

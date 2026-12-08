@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Merge metadata blob, written at `.levcs/merge-record` in the merge
-//! commit's tree (§6.5).
+//! commit's tree.
 
 use serde::{Deserialize, Serialize};
 

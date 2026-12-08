@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tree-sitter handler (§6.3.2).
+//! Tree-sitter handler.
 //!
 //! Parses base, ours, and theirs with a tree-sitter grammar and performs a
 //! structural three-way merge over the named children of the source root,
@@ -12,7 +12,7 @@
 //! Algorithm:
 //!   1. Parse all three. If any parse produces a tree with errors, return
 //!      `NotApplicable`; the cascade then falls through to the textual
-//!      handler (§6.3.3).
+//!      handler.
 //!   2. Extract top-level named children. Each child is identified by
 //!      `(kind, name)` where `name` comes from the grammar's `name` /
 //!      `declarator` field; or, for nodes without a recoverable name, by
@@ -46,7 +46,7 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::handler::{ConflictRegion, MergeHandler, MergeNote, MergeResult, MergeStatus};
 
-/// One of the languages shipped with the built-in handler set (§6.3.2).
+/// One of the languages shipped with the built-in handler set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     Rust,

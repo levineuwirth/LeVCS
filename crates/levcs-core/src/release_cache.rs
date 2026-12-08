@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cached releases (§4.4).
+//! Cached releases.
 //!
 //! A working repository may keep release objects (and their reachable
 //! trees + blobs) in `.levcs/cache/releases/` to accelerate
@@ -22,7 +22,7 @@ use crate::error::{IoExt, Result};
 use crate::hash::ObjectId;
 use crate::repo::Repository;
 
-/// Spec default cap of 1 GiB before LRU eviction kicks in.
+/// Default cap of 1 GiB before LRU eviction kicks in.
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

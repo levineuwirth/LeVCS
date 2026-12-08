@@ -3,7 +3,8 @@
 
 //! Generic LeVCS on-disk object framing.
 //!
-//! Per the v1.1 trust-root revision §2.1, every object on disk is laid out as:
+//! Every object on disk is laid out as follows (`doc/format.md`, "Object
+//! framing"):
 //!
 //! ```text
 //! Offset      Size     Field
@@ -17,8 +18,8 @@
 //! 17+body_len 96*N     Signature entries         -- signed objects only
 //! ```
 //!
-//! Blobs and trees are *not* signed objects (§2.1 lists Commit, Release, and
-//! Authority as signed object types) and have no trailer. For uniformity the
+//! Blobs and trees are *not* signed objects (Commit, Release, and Authority
+//! are the signed object types) and have no trailer. For uniformity the
 //! parser exposes both header and trailer; the trailer is always zero-length
 //! for blobs and trees.
 

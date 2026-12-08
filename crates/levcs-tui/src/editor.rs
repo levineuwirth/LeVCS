@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! External-editor integration for the TUI's `e` key (§6.7).
+//! External-editor integration for the TUI's `e` key.
 //!
 //! The editor flow is:
 //!   1. Write the file's *current* bytes to a temp file in

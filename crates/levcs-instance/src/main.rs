@@ -61,7 +61,7 @@ struct FileConfig {
 const DEFAULT_BIND: &str = "127.0.0.1:7117";
 const DEFAULT_ROOT: &str = "./levcs-data";
 const HELP: &str = "\
-levcs-instance — federation HTTP server (§5.2)
+levcs-instance — federation HTTP server
 
 USAGE:
     levcs-instance [OPTIONS]

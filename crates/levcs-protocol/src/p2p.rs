@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Peer-to-peer transfer protocol (§7.3.6 — `deploy` / `dial`).
+//! Peer-to-peer transfer protocol (`deploy` / `dial`).
 //!
 //! Direct TCP exchange of release/branch contents between two trusted
 //! parties without an intermediary instance. Unlike the federation HTTP
@@ -52,10 +52,9 @@
 //! man-in-the-middle who flips bytes is detected when the recipient
 //! re-hashes each entry and re-verifies signatures via `verify_commit` /
 //! `verify_release`. The handshake's job is identity authentication — not
-//! confidentiality — and is consistent with the spec's description of
-//! "a simple custom protocol over TCP". If users need confidentiality, the
-//! TCP socket is theirs to wrap (SSH tunnel, WireGuard, etc.); the spec
-//! does not mandate it for this command.
+//! confidentiality: this is a simple custom protocol over TCP. If users
+//! need confidentiality, the TCP socket is theirs to wrap (SSH tunnel,
+//! WireGuard, etc.); this command does not provide it.
 //!
 //! # Frame format
 //!

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Client-side instance interaction. Wraps `reqwest::blocking::Client` with
-//! request signing per §5.3 and provides typed methods for the §5.2
-//! endpoints.
+//! request signing (`levcs_protocol::auth`) and provides typed methods for the
+//! endpoints `levcs-instance` serves.
 
 use std::sync::Arc;
 use std::time::Duration;

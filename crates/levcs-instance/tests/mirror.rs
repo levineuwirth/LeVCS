@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inter-instance mirroring (§5.6) and repository movement (§5.7).
+//! Inter-instance mirroring and repository movement.
 //!
 //! These tests boot two in-process instances and exercise the data
 //! plane between them: a source instance receives a push, then a
@@ -379,9 +379,9 @@ async fn migrate_replays_repo_to_fresh_instance() {
         move || {
             let sk = SecretKey::from_seed(seed);
             let client = Client::new(base);
-            // §5.7 step 1: init with the authority object.
+            // Moving a repository, first: init with the authority object.
             client.init(&sk, &repo_id, &auth_bytes).unwrap();
-            // §5.7 step 3: push history.
+            // Then: push history.
             let (pack, commit_id) = build_simple_commit_pack(&sk, auth_id, "f.txt", b"v1\n", None);
             let manifest = PushManifest {
                 authority_hash: auth_id.to_hex(),
@@ -400,8 +400,8 @@ async fn migrate_replays_repo_to_fresh_instance() {
     .await
     .unwrap();
 
-    // The repo_id must be identical on both sides — that is the property
-    // §5.7 promises ("identifiably the same project at the new location").
+    // The repo_id must be identical on both sides: the moved repository is
+    // identifiably the same project at the new location.
     // And the same content yields the same commit hash deterministically.
     assert_eq!(source_commit, migrated_commit);
 

@@ -1,4 +1,4 @@
-# LeVCS conformance corpus (§8.2)
+# LeVCS conformance corpus
 
 This directory is the canonical conformance fixture for the LeVCS merge
 engine. Each manifest specifies the result its selected handler must

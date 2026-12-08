@@ -6,7 +6,7 @@
 //! Boots an in-process instance, pushes a repo with a small tree, then
 //! drives the `levcs inspect` binary against it. Verifies the output
 //! lists the current authority, branch heads, and the requested tree
-//! contents (§7.3.5).
+//! contents.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

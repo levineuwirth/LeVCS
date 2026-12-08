@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Commit object body, per the v1.1 trust-root revision §2.2.
+//! Commit object body (`doc/format.md`, "Commit").
 //!
 //! Field           Type         Description
 //! tree            32 bytes     Hash of the root tree

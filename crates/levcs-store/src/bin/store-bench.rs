@@ -4931,22 +4931,15 @@ fn run_engine(
     // the state the bundle is about — and before the handle is dropped, because
     // the reading only exists while the root is open.
     let unsealed_delta_backlog = reopened.index_maintenance().unsealed_delta_layers;
-    drop(reopened);
-
-    // Per-repository sequence integrity, through the one shared checker.
-    let mut torn_transactions = 0u64;
-    let mut repeated_adoptions = 0u64;
-    for namespace in &namespaces {
-        let mut sequences: Vec<u64> = results
+    // Sequence integrity, asked of the recovery that reopened the root and in
+    // the order it adopted, through the one shared checker.
+    let (torn_transactions, repeated_adoptions) = adoption_faults(
+        reopened
+            .recovery_reports()
             .iter()
-            .filter(|(candidate, _, _, _)| candidate == namespace)
-            .map(|(_, _, sequence, _)| *sequence)
-            .collect();
-        sequences.sort_unstable();
-        let classified = classify_adopted_set(&sequences);
-        torn_transactions += classified.missing_sequences;
-        repeated_adoptions += classified.repeated_adoptions();
-    }
+            .map(|report| report.adopted_shard_sequences.as_slice()),
+    );
+    drop(reopened);
 
     let records = ExternalAckJournal::recover(ack_path).map_err(|e| format!("ack recover: {e}"))?;
 
@@ -5046,6 +5039,25 @@ fn run_engine(
             && records.len() as u64 == acknowledged,
         ack_journal_digest: digest_file(ack_path)?,
     })
+}
+
+/// Sequences missing from what recovery adopted, and sequences it adopted
+/// more than once or out of order, summed over the shards.
+///
+/// Each shard's list is classified as recovery reported it. This used to
+/// classify the receipts the live run collected, sorted, per repository:
+/// those are contiguous by construction and sorting removes any regression,
+/// so both counts were zero whatever recovery had done, and the bundle's
+/// refusal on a torn or repeated adoption could not fire.
+fn adoption_faults<'a>(adopted_by_shard: impl Iterator<Item = &'a [u64]>) -> (u64, u64) {
+    let mut torn_transactions = 0u64;
+    let mut repeated_adoptions = 0u64;
+    for adopted in adopted_by_shard {
+        let classified = classify_adopted_set(adopted);
+        torn_transactions += classified.missing_sequences;
+        repeated_adoptions += classified.repeated_adoptions();
+    }
+    (torn_transactions, repeated_adoptions)
 }
 
 /// Every blob, tree, and commit identifier in every recovered acknowledgment
@@ -7479,6 +7491,21 @@ sys.exit(1 if errors else 0)
             run.signings, run.transactions,
             "measured signings must equal measured commits exactly"
         );
+    }
+
+    /// The check is over what recovery adopted, in its order, per shard. A
+    /// frame adopted twice, one adopted out of order and a hole are each
+    /// counted; the same lists sorted would hide the first two.
+    #[test]
+    fn adoption_faults_are_read_from_each_shards_adopted_order() {
+        let clean: &[u64] = &[0, 1, 2, 3];
+        let repeated: &[u64] = &[0, 1, 1, 2];
+        let regressed: &[u64] = &[5, 6, 4, 7];
+        let holed: &[u64] = &[0, 1, 4];
+        assert_eq!(adoption_faults([clean, &[]].into_iter()), (0, 0));
+        assert_eq!(adoption_faults([clean, repeated].into_iter()).1, 1);
+        assert_eq!(adoption_faults([regressed].into_iter()).1, 1);
+        assert_eq!(adoption_faults([holed, clean].into_iter()).0, 2);
     }
 
     #[test]

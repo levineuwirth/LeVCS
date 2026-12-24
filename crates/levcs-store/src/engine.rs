@@ -168,7 +168,10 @@ struct EngineShared {
     /// engine consumes reports and keeps only their effects, and this is the
     /// one effect production needs.
     reclaimed_run_names: Vec<(u16, String)>,
-    #[cfg(test)]
+    /// The whole reports, for a build that checks recovery and not for one
+    /// that serves: a report lists every sequence recovery adopted, which is
+    /// one integer per frame in the root.
+    #[cfg(any(test, feature = "store-internals"))]
     recovery_reports: Vec<crate::recovery::ShardRecoveryReport>,
     /// Observed committed-root CAS contention.
     ///
@@ -350,7 +353,7 @@ impl StoreEngine {
                 .collect(),
             #[cfg(test)]
             initialization,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "store-internals"))]
             recovery_reports: recovered.iter().map(|shard| shard.report.clone()).collect(),
             #[cfg(test)]
             root_cas_retries: std::sync::atomic::AtomicU64::new(0),
@@ -569,6 +572,22 @@ impl StoreEngine {
     /// decision-9.8 capacity bound.
     pub fn operation_status_metrics(&self) -> OperationStatusMetricSnapshot {
         self.shared.status_metrics.snapshot()
+    }
+
+    /// What recovery concluded about each shard when this engine opened, in
+    /// shard order.
+    ///
+    /// The adopted sequences in particular: a harness that wants to know
+    /// whether a reopen adopted a frame twice or skipped one has to ask the
+    /// recovery that did the adopting. Receipts a live sequencer handed out
+    /// are contiguous by construction and say nothing about it.
+    ///
+    /// Behind `store-internals`, as the crash driver's reading of the same
+    /// report is. The default build drops the reports once it has acted on
+    /// them.
+    #[cfg(any(test, feature = "store-internals"))]
+    pub fn recovery_reports(&self) -> &[crate::recovery::ShardRecoveryReport] {
+        &self.shared.recovery_reports
     }
 
     /// What index maintenance has done and what it still owes, root-wide.

@@ -2191,6 +2191,19 @@ fn merge_run(args: MergeArgs) -> Result<()> {
     let base_files = collect_tree_files(&repo, base_commit.tree, "")?;
     let ours_files = collect_tree_files(&repo, head_commit.tree, "")?;
     let theirs_files = collect_tree_files(&repo, theirs_commit.tree, "")?;
+    // The executable bit travels beside the bytes and is merged apart from
+    // them. Comparing bytes alone dropped a mode-only change, wrote a file
+    // theirs added without its bit, and indexed every file as not executable.
+    let executable_in = |tree: ObjectId| -> Result<HashMap<String, bool>> {
+        Ok(repo
+            .tree_files(tree, "")?
+            .into_iter()
+            .map(|f| (f.path, f.executable))
+            .collect())
+    };
+    let base_exec = executable_in(base_commit.tree)?;
+    let ours_exec = executable_in(head_commit.tree)?;
+    let theirs_exec = executable_in(theirs_commit.tree)?;
 
     // Layered config per §6.6.3 — `.levcs/merge.local.toml` over
     // `.levcs/merge.toml`. Promotions in the local override are
@@ -2449,8 +2462,24 @@ fn merge_run(args: MergeArgs) -> Result<()> {
             .map(|(p, _)| p.as_str())
             .chain(deletes.iter().map(|p| p.as_str())),
     )?;
+    let executable: HashMap<&String, bool> = merged_files
+        .keys()
+        .map(|path| {
+            let bit = merged_executable(
+                base_exec.get(path).copied(),
+                ours_exec.get(path).copied(),
+                theirs_exec.get(path).copied(),
+            );
+            (path, bit)
+        })
+        .collect();
     for (path, bytes) in writes {
-        wt.write_file(path, bytes, levcs_core::worktree::Perms::Keep)?;
+        let perms = if executable[path] {
+            levcs_core::worktree::Perms::Executable
+        } else {
+            levcs_core::worktree::Perms::Regular
+        };
+        wt.write_file(path, bytes, perms)?;
     }
     for path in deletes {
         wt.remove_file(path)?;
@@ -2473,7 +2502,7 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         idx.upsert(IndexEntry {
             path: path.clone(),
             blob_hash: id,
-            mode: 0,
+            mode: if executable[path] { 0o111 } else { 0 },
             flags,
             mtime_micros: 0,
             size: bytes.len() as u64,
@@ -3195,6 +3224,24 @@ fn merge_review() -> Result<()> {
         report.written, report.skipped
     );
     Ok(())
+}
+
+/// The executable bit of a merged file, from the bit on each side that has
+/// the file. Where both have it and differ, the side that changed it since
+/// the base wins; with no base to say (both added the file), ours does.
+fn merged_executable(base: Option<bool>, ours: Option<bool>, theirs: Option<bool>) -> bool {
+    match (ours, theirs) {
+        (Some(ours), Some(theirs)) if ours == theirs => ours,
+        (Some(ours), Some(theirs)) => {
+            if base == Some(ours) {
+                theirs
+            } else {
+                ours
+            }
+        }
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => false,
+    }
 }
 
 /// The merge bases of `a` and `b`: every common ancestor that no other

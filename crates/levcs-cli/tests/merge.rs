@@ -761,3 +761,90 @@ fn criss_cross_merge_picks_one_base_and_says_so() {
     );
     assert!(work.join("n.txt").is_file());
 }
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(perms.mode() | 0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// A three-way merge carries the executable bit as a fast-forward does:
+/// a file theirs made executable becomes executable, a file theirs added
+/// as executable arrives executable, and a file that was executable on
+/// both sides stays so, on disk, in the index and in the merge commit.
+#[cfg(unix)]
+#[test]
+fn three_way_merge_keeps_and_merges_the_executable_bit() {
+    let (work, xdg) = init_repo();
+    std::fs::write(work.join("kept.sh"), "#!/bin/sh\n").unwrap();
+    set_executable(&work.join("kept.sh"));
+    std::fs::write(work.join("tool.sh"), "#!/bin/sh\necho tool\n").unwrap();
+    commit_file(&work, &xdg, "a.txt", "base\n", "base");
+    assert!(is_executable(&work.join("kept.sh")));
+    assert!(!is_executable(&work.join("tool.sh")));
+    create_branch(&work, &xdg, "feat");
+
+    // Main moves, so the merge is three-way.
+    commit_file(&work, &xdg, "main.txt", "main\n", "main change");
+
+    // Theirs: tool.sh becomes executable with the same bytes, and a new
+    // executable file arrives.
+    switch(&work, &xdg, "feat");
+    set_executable(&work.join("tool.sh"));
+    std::fs::write(work.join("new.sh"), "#!/bin/sh\necho new\n").unwrap();
+    set_executable(&work.join("new.sh"));
+    let (code, _, e) = run(&["track", "--all"], &work, &xdg);
+    assert_eq!(code, 0, "track: {e}");
+    let (code, _, e) = run(&["commit", "-m", "modes"], &work, &xdg);
+    assert_eq!(code, 0, "commit modes: {e}");
+
+    switch(&work, &xdg, "main");
+    assert!(!is_executable(&work.join("tool.sh")), "main has no +x yet");
+    let (code, _, e) = run(&["merge", "feat"], &work, &xdg);
+    assert_eq!(code, 0, "merge feat: {e}");
+
+    assert!(
+        is_executable(&work.join("tool.sh")),
+        "theirs made tool.sh executable; the merge dropped it"
+    );
+    assert!(
+        is_executable(&work.join("new.sh")),
+        "theirs added new.sh executable; the merge wrote it without the bit"
+    );
+    assert!(is_executable(&work.join("kept.sh")));
+
+    // The index agrees with the working tree: nothing is modified between
+    // the merge and its commit.
+    let (code, status, e) = run(&["status"], &work, &xdg);
+    assert_eq!(code, 0, "status: {e}");
+    for line in status.lines() {
+        assert!(
+            !(line.contains("modified") && line.contains(".sh")),
+            "status reports a script as modified after the merge: {status}"
+        );
+    }
+
+    let (code, _, e) = run(&["commit", "-m", "merge feat"], &work, &xdg);
+    assert_eq!(code, 0, "commit the merge: {e}");
+
+    // The merge commit records the bits: leave and come back.
+    switch(&work, &xdg, "feat");
+    switch(&work, &xdg, "main");
+    assert!(
+        is_executable(&work.join("tool.sh")),
+        "tool.sh in the commit"
+    );
+    assert!(is_executable(&work.join("new.sh")), "new.sh in the commit");
+    assert!(
+        is_executable(&work.join("kept.sh")),
+        "kept.sh in the commit"
+    );
+}

@@ -214,23 +214,46 @@ impl SignedObject {
                 header.object_type.name()
             )));
         }
-        // Bounds-check every offset arithmetic step. A hostile peer can
-        // set body_len or the trailer count to values that, when cast to
-        // usize and summed, overflow — turning what should be a graceful
-        // "body truncated" error into a panic. Use `checked_*` throughout.
-        let body_start = HEADER_SIZE;
-        let body_len = usize::try_from(header.body_len)
-            .map_err(|_| Error::MalformedObject("body_len exceeds usize".into()))?;
-        let body_end = body_start
-            .checked_add(body_len)
-            .ok_or_else(|| Error::MalformedObject("body offset overflow".into()))?;
-        // The body and the count byte after it. Written `body_end + 1`, this
+        let (body, signatures) = decode_frame(&header, bytes)?;
+        Ok(Self {
+            object_type: header.object_type,
+            body,
+            signatures,
+        })
+    }
+}
+
+/// The body and signatures of the object `bytes` holds, whose header is
+/// `header`. The one reading of the framing, for every object type: an
+/// object is its header, its body, for a signed type its trailer, and
+/// nothing after. `RawObject::parse` had its own copy of this without the
+/// last rule, so a blob or tree with bytes appended parsed as a second
+/// object with another id and the same body.
+fn decode_frame(
+    header: &ObjectHeader,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<SignatureEntry>), Error> {
+    // Bounds-check every offset arithmetic step. A hostile peer can set
+    // body_len or the trailer count to values that, when cast to usize and
+    // summed, overflow, turning what should be a graceful "body truncated"
+    // error into a panic. Use `checked_*` throughout.
+    let body_start = HEADER_SIZE;
+    let body_len = usize::try_from(header.body_len)
+        .map_err(|_| Error::MalformedObject("body_len exceeds usize".into()))?;
+    let body_end = body_start
+        .checked_add(body_len)
+        .ok_or_else(|| Error::MalformedObject("body offset overflow".into()))?;
+    if bytes.len() < body_end {
+        return Err(Error::MalformedObject("body truncated".into()));
+    }
+    let mut signatures = Vec::new();
+    let end = if header.object_type.is_signed() {
+        // The count byte after the body. Written `body_end + 1`, the bound
         // overflowed for a body ending at usize::MAX, and a 16-byte header
         // panicked the parser: in release builds as well, at the slice.
         if bytes.len() <= body_end {
-            return Err(Error::MalformedObject("body truncated".into()));
+            return Err(Error::MalformedObject("missing signature trailer".into()));
         }
-        let body = bytes[body_start..body_end].to_vec();
         let count = bytes[body_end] as usize;
         let trailer_start = body_end
             .checked_add(1)
@@ -244,25 +267,25 @@ impl SignedObject {
         if bytes.len() < trailer_end {
             return Err(Error::InvalidSignatureTrailer);
         }
-        let mut signatures = Vec::with_capacity(count);
+        signatures.reserve(count);
         for i in 0..count {
             let off = trailer_start + i * SIGNATURE_ENTRY_SIZE;
             signatures.push(SignatureEntry::decode(
                 &bytes[off..off + SIGNATURE_ENTRY_SIZE],
             )?);
         }
-        if bytes.len() != trailer_end {
-            return Err(Error::MalformedObject(format!(
-                "trailing garbage after signed object: {} extra byte(s)",
-                bytes.len() - trailer_end
-            )));
-        }
-        Ok(Self {
-            object_type: header.object_type,
-            body,
-            signatures,
-        })
+        trailer_end
+    } else {
+        body_end
+    };
+    if bytes.len() != end {
+        return Err(Error::MalformedObject(format!(
+            "trailing garbage after {} object: {} extra byte(s)",
+            header.object_type.name(),
+            bytes.len() - end
+        )));
     }
+    Ok((bytes[body_start..body_end].to_vec(), signatures))
 }
 
 /// A `RawObject` is a parsed but un-typed object. Useful when reading an
@@ -277,46 +300,7 @@ pub struct RawObject {
 impl RawObject {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let header = ObjectHeader::decode(bytes)?;
-        // Same overflow concern as SignedObject::parse — see the note
-        // there. Same checked-arithmetic discipline applied here.
-        let body_start = HEADER_SIZE;
-        let body_len = usize::try_from(header.body_len)
-            .map_err(|_| Error::MalformedObject("body_len exceeds usize".into()))?;
-        let body_end = body_start
-            .checked_add(body_len)
-            .ok_or_else(|| Error::MalformedObject("body offset overflow".into()))?;
-        if bytes.len() < body_end {
-            return Err(Error::MalformedObject("body truncated".into()));
-        }
-        let body = bytes[body_start..body_end].to_vec();
-        let signatures = if header.object_type.is_signed() {
-            if bytes.len() < body_end + 1 {
-                return Err(Error::MalformedObject("missing signature trailer".into()));
-            }
-            let count = bytes[body_end] as usize;
-            let trailer_start = body_end
-                .checked_add(1)
-                .ok_or_else(|| Error::MalformedObject("trailer offset overflow".into()))?;
-            let trailer_size = count
-                .checked_mul(SIGNATURE_ENTRY_SIZE)
-                .ok_or(Error::InvalidSignatureTrailer)?;
-            let trailer_end = trailer_start
-                .checked_add(trailer_size)
-                .ok_or(Error::InvalidSignatureTrailer)?;
-            if bytes.len() < trailer_end {
-                return Err(Error::InvalidSignatureTrailer);
-            }
-            let mut sigs = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = trailer_start + i * SIGNATURE_ENTRY_SIZE;
-                sigs.push(SignatureEntry::decode(
-                    &bytes[off..off + SIGNATURE_ENTRY_SIZE],
-                )?);
-            }
-            sigs
-        } else {
-            Vec::new()
-        };
+        let (body, signatures) = decode_frame(&header, bytes)?;
         Ok(Self {
             object_type: header.object_type,
             body,
@@ -334,6 +318,10 @@ impl RawObject {
         .encode();
         let signed = self.object_type.is_signed();
         let n = self.signatures.len();
+        // As `SignedObject::serialize`: the count is one byte, and writing
+        // `n as u8` for more would produce an object that names fewer
+        // signatures than it carries.
+        assert!(n <= 255, "too many signatures");
         let trailer_size = if signed {
             1 + n * SIGNATURE_ENTRY_SIZE
         } else {
@@ -423,6 +411,67 @@ mod tests {
                 assert!(matches!(signed, Ok(Err(_))), "{object_type:?} {body_len}");
                 let raw = std::panic::catch_unwind(|| RawObject::parse(&bytes));
                 assert!(matches!(raw, Ok(Err(_))), "{object_type:?} {body_len}");
+            }
+        }
+    }
+
+    /// An object is its framing and nothing after it, for every type and
+    /// through both parsers. `RawObject::parse` used to stop reading at the
+    /// end of the framing, so a blob or tree with bytes appended was a
+    /// second valid object, with another id and the same body.
+    #[test]
+    fn bytes_after_an_object_are_refused_by_both_parsers() {
+        for object_type in [
+            ObjectType::Blob,
+            ObjectType::Tree,
+            ObjectType::Commit,
+            ObjectType::Release,
+            ObjectType::Authority,
+        ] {
+            let mut bytes = RawObject {
+                object_type,
+                body: b"body".to_vec(),
+                signatures: Vec::new(),
+            }
+            .serialize();
+            assert!(RawObject::parse(&bytes).is_ok(), "{object_type:?}");
+            bytes.push(0);
+            assert!(
+                RawObject::parse(&bytes).is_err(),
+                "{object_type:?} with one byte appended"
+            );
+            if object_type.is_signed() {
+                assert!(SignedObject::parse(&bytes).is_err(), "{object_type:?}");
+            }
+        }
+    }
+
+    /// The two parsers read one framing: on any input a signed type's bytes
+    /// parse through both or through neither, to the same fields.
+    #[test]
+    fn the_two_parsers_agree_on_signed_objects() {
+        let mut so = SignedObject::new(ObjectType::Release, b"release body".to_vec());
+        so.signatures.push(SignatureEntry {
+            public_key: [1u8; 32],
+            signature: [2u8; 64],
+        });
+        let whole = so.serialize();
+        for len in 0..=whole.len() + 1 {
+            let mut bytes = whole.clone();
+            bytes.resize(len, 0xAA);
+            match (SignedObject::parse(&bytes), RawObject::parse(&bytes)) {
+                (Ok(signed), Ok(raw)) => {
+                    assert_eq!(len, whole.len());
+                    assert_eq!(signed.body, raw.body);
+                    assert_eq!(signed.signatures, raw.signatures);
+                }
+                (Err(_), Err(_)) => assert_ne!(len, whole.len()),
+                (signed, raw) => panic!(
+                    "at {len} of {} bytes the parsers disagree: signed {:?}, raw {:?}",
+                    whole.len(),
+                    signed.map(|_| ()),
+                    raw.map(|_| ())
+                ),
             }
         }
     }

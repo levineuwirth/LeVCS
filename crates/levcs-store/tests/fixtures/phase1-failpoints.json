@@ -122,10 +122,10 @@
       "required_outcome": "EitherWhole",
       "victim_placement": "group-wide",
       "drive": {
-        "action": "fail",
+        "action": "continue",
         "fault": "fence-eio"
       },
-      "rationale": "On Linux an fdatasync error may be reported exactly once, after which the kernel has already dropped the dirty pages, so a retry can return success while the data is permanently gone. A failed fence therefore proves nothing about durability in either direction, which is why contract review 2026-07-24-A moved this row to EitherWhole. The shard poisons and never retries the fence."
+      "rationale": "On Linux an fdatasync error may be reported exactly once, after which the kernel has already dropped the dirty pages, so a retry can return success while the data is permanently gone. A failed fence therefore proves nothing about durability in either direction, which is why contract review 2026-07-24-A moved this row to EitherWhole. The shard poisons and never retries the fence. The row is driven by the fault and not by the failpoint: the failpoint returns before the fence is attempted, so with action fail the armed fence-eio was never delivered and the fence's own error branch never ran."
     },
     {
       "failpoint": "FenceAmbiguous",

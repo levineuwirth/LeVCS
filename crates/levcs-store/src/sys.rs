@@ -137,6 +137,17 @@ mod fault_state {
         *ARMED.lock().expect("fault mutex") = None;
     }
 
+    /// The fault still armed, if the call under test did not consume it.
+    ///
+    /// A fault is delivered only at the site it targets, so one that is still
+    /// here after the call was armed for a site the call never reached. That
+    /// is how a crash-matrix row came to name `fence-eio` for a year without
+    /// the fence ever failing: a failpoint returned first, and the exit code
+    /// was the same either way.
+    pub fn pending(_serial: &FaultSerial) -> Option<Fault> {
+        *ARMED.lock().expect("fault mutex")
+    }
+
     /// Consume the armed fault only if this call site is the one it targets.
     ///
     /// One-shot, but *selective*. An unconditional take was a real bug: the
@@ -157,7 +168,7 @@ mod fault_state {
 // Reached by A3 through `drive::faults` rather than by making `sys` public;
 // the module stays private so the funnel invariant holds.
 #[cfg(feature = "failpoints")]
-pub use fault_state::{arm, disarm, serial, FaultSerial};
+pub use fault_state::{arm, disarm, pending, serial, FaultSerial};
 
 #[cfg(feature = "failpoints")]
 #[inline]

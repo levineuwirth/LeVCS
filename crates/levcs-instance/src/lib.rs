@@ -45,14 +45,17 @@ use levcs_protocol::wire::{InfoResponse, InstanceInfo, RefList};
 use levcs_protocol::{Pack, PackError, PackLimits};
 use tokio::sync::{OwnedRwLockReadGuard, Semaphore};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstanceConfig {
     pub root: PathBuf,
     #[serde(default)]
     pub storage_mode: String, // full, release, metadata
     #[serde(default)]
     pub federation_peers: Vec<String>,
-    #[serde(default)]
+    /// The merge handlers a pushed merge record may name. An empty list
+    /// turns the check off, so it is never the default: a caller that wants
+    /// it off writes the empty list.
+    #[serde(default = "default_allowed_handlers")]
     pub allowed_handlers: Vec<String>,
     /// Per-repository mirror declarations. A repo whose `repo_id`
     /// matches one of these entries is treated as a mirror of `source` —
@@ -70,6 +73,31 @@ pub struct InstanceConfig {
     /// make it read, hold or decode.
     #[serde(default)]
     pub limits: Limits,
+}
+
+/// The allowlist an instance serves with when its configuration names none.
+/// The one place it is written: the binary, `InstanceConfig::default()` and
+/// a deserialized configuration all read it here.
+pub fn default_allowed_handlers() -> Vec<String> {
+    vec!["builtin".into()]
+}
+
+/// What the binary serves with when its configuration file names nothing.
+/// `Default` was derived, which gave an empty allowlist where the binary
+/// gives `["builtin"]`; every test built on the derived value ran with the
+/// handler check off.
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            storage_mode: String::new(),
+            federation_peers: Vec::new(),
+            allowed_handlers: default_allowed_handlers(),
+            mirrors: Vec::new(),
+            creators: Vec::new(),
+            limits: Limits::default(),
+        }
+    }
 }
 
 /// What the instance takes on at once, and how much any one request may

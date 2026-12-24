@@ -116,7 +116,7 @@ impl Instance {
             root: root.clone(),
             storage_mode: "full".into(),
             federation_peers: Vec::new(),
-            allowed_handlers: Vec::new(),
+            allowed_handlers: levcs_instance::default_allowed_handlers(),
             mirrors: Vec::new(),
             creators: vec![alice],
             limits,

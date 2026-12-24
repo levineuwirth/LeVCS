@@ -9,7 +9,10 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use levcs_identity::authority::{parse_toml_authority, AuthorityBody};
+use levcs_core::ObjectId;
+use levcs_identity::authority::{
+    parse_toml_authority, AuthorityBody, MemberEntry, PolicyEntry, Role, AUTHORITY_SCHEMA_VERSION,
+};
 use levcs_identity::keys::{PublicKey, SecretKey};
 
 const ITERS: u32 = 5_000;
@@ -92,22 +95,107 @@ fn authority_body_parse_survives_crafted_length_prefixes() {
     }
 }
 
+/// A body `AuthorityBody::parse` accepts, with members and policy entries
+/// so that the length-prefixed fields a mutation can reach are all present.
+fn valid_authority_body() -> AuthorityBody {
+    let owner = SecretKey::from_seed([7u8; 32]).public();
+    let member = SecretKey::from_seed([9u8; 32]).public();
+    let mut body = AuthorityBody {
+        schema_version: AUTHORITY_SCHEMA_VERSION,
+        repo_id: ObjectId::from_bytes([3u8; 32]),
+        previous_authority: ObjectId::from_bytes([0u8; 32]),
+        version: 1,
+        created_micros: 1_700_000_000_000_000,
+        members: vec![
+            MemberEntry {
+                key: owner,
+                handle: "owner".into(),
+                role: Role::Owner,
+                added_micros: 1,
+                added_by: owner,
+            },
+            MemberEntry {
+                key: member,
+                handle: "member".into(),
+                role: Role::Contributor,
+                added_micros: 2,
+                added_by: owner,
+            },
+        ],
+        policy: vec![
+            PolicyEntry {
+                key: "alpha".into(),
+                value: b"one".to_vec(),
+            },
+            PolicyEntry {
+                key: "beta".into(),
+                value: b"two".to_vec(),
+            },
+        ],
+    };
+    body.normalize().expect("a valid body normalizes");
+    body
+}
+
+/// What re-encoding an accepted body does, as `doc/format.md` states it.
+/// The writer sorts members and policy entries and the parser does not
+/// require the order, so:
+///
+/// - a body already in the writer's order encodes back to the same bytes;
+/// - one that is only out of order encodes to the sorted form, and parses
+///   back to the sorted body;
+/// - one with a key twice, which the parser also accepts, cannot be encoded.
+///
+/// The inputs are a valid encoding with a few bits flipped. Uniform random
+/// bytes, which this test used before, almost never pass the schema version
+/// and the member counts, so its assertions were never reached and it passed
+/// for a parser that rejected everything. The floors below keep that from
+/// coming back.
 #[test]
 fn authority_body_round_trip_when_parse_succeeds() {
+    let valid = valid_authority_body().encode().expect("encode");
     let mut seed = 0xbeef_dead_4321_8765u64;
+    let mut hits = 0u32;
+    let mut identical = 0u32;
+    let mut reordered = 0u32;
     for _ in 0..ITERS {
-        let n = rand_size(&mut seed);
-        let bytes = rand_bytes(&mut seed, n);
-        if let Ok(parsed) = AuthorityBody::parse(&bytes) {
-            // Encode then re-parse — must yield the same body.
-            let re = parsed.encode().expect("re-encode");
-            let re_parsed = AuthorityBody::parse(&re).expect("re-parse");
-            assert_eq!(parsed.repo_id, re_parsed.repo_id);
-            assert_eq!(parsed.version, re_parsed.version);
-            assert_eq!(parsed.members.len(), re_parsed.members.len());
-            assert_eq!(parsed.policy.len(), re_parsed.policy.len());
+        let mut bytes = valid.clone();
+        for _ in 0..(lcg(&mut seed) % 3 + 1) {
+            let index = (lcg(&mut seed) as usize) % bytes.len();
+            bytes[index] ^= 1 << (lcg(&mut seed) % 8);
+        }
+        let Ok(parsed) = AuthorityBody::parse(&bytes) else {
+            continue;
+        };
+        hits += 1;
+        let mut sorted = parsed.clone();
+        if sorted.normalize().is_err() {
+            assert!(
+                parsed.encode().is_err(),
+                "a body the writer refuses was encoded, seed {seed:#x}"
+            );
+            continue;
+        }
+        let re = parsed.encode().expect("re-encode");
+        assert_eq!(
+            AuthorityBody::parse(&re).expect("re-parse"),
+            sorted,
+            "the re-encoded body is not the sorted one, seed {seed:#x}"
+        );
+        if sorted == parsed {
+            assert_eq!(re, bytes, "round-trip mismatch on seed {seed:#x}");
+            identical += 1;
+        } else {
+            reordered += 1;
         }
     }
+    // At this seed: 4,233 parse, 4,164 in the writer's order, 69 out of it,
+    // and none with a key twice, so that branch is here and is not reached.
+    assert!(
+        identical >= ITERS / 2 && reordered > 0,
+        "of {ITERS} mutated bodies {hits} parsed, {identical} in the writer's order and \
+         {reordered} out of it, so the round trip was barely checked"
+    );
 }
 
 #[test]

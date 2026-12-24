@@ -50,7 +50,8 @@ jobs:
         run: cargo build --workspace --benches --locked
 
   # Gate: the workspace builds on the rust-version Cargo.toml declares. The
-  # version is read from Cargo.toml, so the two cannot drift apart.
+  # version is read from Cargo.toml, so the two cannot drift apart, and every
+  # crate inherits it, so an older toolchain is refused by name.
   msrv:
     name: msrv
     runs-on: ubuntu-latest
@@ -73,6 +74,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo check --workspace --all-targets --locked
+
+      # The line above builds levcs-store with its default features. The crash
+      # driver, the harness and store-bench exist only under these.
+      - run: >-
+          cargo check -p levcs-store --all-targets --locked
+          --features failpoints,store-internals,store-privileged,bench-harness
 
   # Gate: no locked crate has a known vulnerability in the RustSec
   # database. Unmaintained and unsound crates are reported as warnings and

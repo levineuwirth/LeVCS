@@ -189,7 +189,7 @@ fn take_fault_if(_matches: impl Fn(&Fault) -> bool) -> Option<Fault> {
 }
 
 fn eio(what: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("injected EIO during {what}"))
+    io::Error::other(format!("injected EIO during {what}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2164,11 +2164,13 @@ mod tests {
         let path = dir.path().join("LOCK");
         let a = File::options()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&path)
             .expect("open a");
         let b = File::options()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&path)
             .expect("open b");

@@ -208,6 +208,11 @@ struct Submission {
 /// makes "at a group boundary" structural: the loop publishes any open group
 /// before it runs one, so a checkpoint cannot advance the committed sequence
 /// past frames that are still unfenced.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Submit is the variant every transaction sends; boxing it to match a \
+              checkpoint's size would add an allocation to each submission"
+)]
 enum Command {
     Submit(Submission),
     Checkpoint(Sender<Result<Option<Arc<RetainedGeneration>>, StoreError>>),
@@ -306,13 +311,17 @@ impl StoreEngine {
             Arc::clone(&staging_durability),
         )?;
 
-        let config = RecoveryConfig::from_store_options(&options)
-            .with_projection_recovery_resolver(staging.as_ref());
-        let mut recovered = Vec::with_capacity(session.shard_count() as usize);
-        for shard in 0..session.shard_count() {
-            recovered.push(session.recover_shard(shard, &config)?);
-        }
-        drop(config);
+        // The configuration borrows `staging`, and that borrow ends with this
+        // block, before anything below moves or shares it.
+        let recovered = {
+            let config = RecoveryConfig::from_store_options(&options)
+                .with_projection_recovery_resolver(staging.as_ref());
+            let mut recovered = Vec::with_capacity(session.shard_count() as usize);
+            for shard in 0..session.shard_count() {
+                recovered.push(session.recover_shard(shard, &config)?);
+            }
+            recovered
+        };
 
         // Scope 3.8 step 12. Readiness is a computed field of each shard's
         // report; a shard that is not ready is not a shard this engine may
@@ -4653,6 +4662,10 @@ impl ShardWriter {
 
     /// The successor pin: what the predecessor held, plus the sealed segment
     /// and the checkpoint, with the active tail replaced by the fresh journal.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one caller, which holds each of these as a separate fact of the checkpoint"
+    )]
     fn retain_checkpointed_generation(
         &self,
         root: &CommittedRoot,
@@ -5763,16 +5776,26 @@ mod tests {
     /// a parameter can.
     #[cfg(feature = "failpoints")]
     pub(super) type WriterSerial = crate::sys::FaultSerial;
+    /// Without `failpoints` there is no registry to serialize. A token of its
+    /// own type and not `()`, so that `let serial = writer_serial();` binds a
+    /// value in both builds and the call sites stay the same.
     #[cfg(not(feature = "failpoints"))]
-    pub(super) type WriterSerial = ();
+    pub(super) struct WriterSerial;
 
     pub(super) fn writer_serial() -> WriterSerial {
         #[cfg(feature = "failpoints")]
         {
             crate::sys::serial()
         }
+        #[cfg(not(feature = "failpoints"))]
+        {
+            WriterSerial
+        }
     }
 
+    /// For the one test that opens a journal beside the engine, which exists
+    /// only where the drive seam does.
+    #[cfg(feature = "store-internals")]
     fn counters() -> Arc<DurabilityCounters> {
         Arc::new(DurabilityCounters::default())
     }
@@ -6769,7 +6792,8 @@ mod tests {
     #[test]
     fn near_misses_of_the_legacy_signature_are_unrecognized_rather_than_legacy() {
         let serial = writer_serial();
-        let cases: [(&str, &dyn Fn(&Path)); 6] = [
+        type Case<'a> = (&'a str, &'a dyn Fn(&Path));
+        let cases: [Case; 6] = [
             ("63 hex characters", &|root: &Path| {
                 std::fs::create_dir_all(root.join("a".repeat(63)).join(".levcs")).expect("tree");
             }),
@@ -7670,8 +7694,8 @@ mod tests {
         members: u8,
         expiring: u8,
     ) -> Vec<Result<CommitReceipt, StoreError>> {
-        let outcomes: Arc<Mutex<Vec<(u8, Result<CommitReceipt, StoreError>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type Outcomes = Vec<(u8, Result<CommitReceipt, StoreError>)>;
+        let outcomes: Arc<Mutex<Outcomes>> = Arc::new(Mutex::new(Vec::new()));
         std::thread::scope(|scope| {
             for index in 0..members {
                 let outcomes = Arc::clone(&outcomes);
@@ -8739,8 +8763,12 @@ mod index_maintenance_tests {
                     first_out = Some(output);
                 }
             }
-            if first_out.is_some() && second_out.is_some() {
-                return (first_out.expect("checked"), second_out.expect("checked"));
+            match (first_out.take(), second_out.take()) {
+                (Some(first), Some(second)) => return (first, second),
+                (first, second) => {
+                    first_out = first;
+                    second_out = second;
+                }
             }
             assert!(
                 start.elapsed() < Duration::from_secs(30),

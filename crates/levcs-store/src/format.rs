@@ -296,7 +296,7 @@ pub fn verify_complete(
     let total_len = read_u64(header, off::TOTAL_LEN);
     let payload_len = read_u64(header, off::PAYLOAD_LEN);
     if total_len < MIN_FRAME_LEN
-        || total_len % FRAME_ALIGNMENT != 0
+        || !total_len.is_multiple_of(FRAME_ALIGNMENT)
         || total_len > file_remaining
         || total_len > bytes.len() as u64
     {

@@ -160,6 +160,10 @@ impl GroupBuilder {
     /// A frame larger than `max_group_bytes` on its own would otherwise never
     /// be admitted by any group, so a frame is always accepted into an empty
     /// group: the byte bound is a batching bound, not an admission bound.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the frame itself, handed back to open the next group with"
+    )]
     pub fn push(&mut self, frame: Frame) -> Result<(), Frame> {
         let frame_bytes = frame.header.total_len;
         if !self.frames.is_empty()

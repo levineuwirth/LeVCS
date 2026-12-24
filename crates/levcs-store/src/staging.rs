@@ -127,11 +127,7 @@ impl RecoveredProjectionArtifacts {
                     "recovered staged-projection index entry count overflowed".into(),
                 )
             })?;
-        let delta_entries = u64::try_from(index_delta.len()).map_err(|_| {
-            StoreError::Corruption(
-                "recovered staged-projection delta count does not fit u64".into(),
-            )
-        })?;
+        let delta_entries = index_delta.len();
         let total_entries = run_entries.checked_add(delta_entries).ok_or_else(|| {
             StoreError::Corruption(
                 "recovered staged-projection total index count overflowed".into(),
@@ -524,6 +520,10 @@ impl ProjectionAdoption {
     }
 
     /// Prove artifact retention against the state readers actually capture.
+    #[allow(
+        dead_code,
+        reason = "no caller on main; whether to keep it is the author's call (audit 2026-12-24)"
+    )]
     pub(crate) fn artifact_is_referenced(&self, root: &CommittedRoot, path: &Path) -> bool {
         root.references_path(path)
     }
@@ -5701,7 +5701,7 @@ mod b3_tests {
         // names the whole certified record, and a reader validates the artifact
         // before extracting from its decoded vector.
         let file_bytes = std::fs::metadata(
-            &session_files(&session_directory)
+            session_files(&session_directory)
                 .into_iter()
                 .find(|path| {
                     path.file_name()

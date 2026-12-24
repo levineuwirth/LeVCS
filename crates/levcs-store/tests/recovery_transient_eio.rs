@@ -134,8 +134,7 @@ fn a_read_error_in_the_active_journal_refuses_the_open_and_changes_nothing() {
     let before = tree(&root);
 
     let error = open_with_read_error_at(&serial, offsets[1], options(&root, 1))
-        .err()
-        .expect("a read error in the active journal refuses the open");
+        .expect_err("a read error in the active journal refuses the open");
     let message = error.to_string();
     assert!(
         message.contains(&format!("failed at offset {}", offsets[1]))
@@ -175,8 +174,7 @@ fn a_read_error_in_an_empty_journals_tail_refuses_the_open() {
     // Past the first read of the tail, which starts where the frames would.
     let past_the_first_read = JOURNAL_HEADER_LEN as u64 + (1 << 20);
     let error = open_with_read_error_at(&serial, past_the_first_read, options(&root, 1))
-        .err()
-        .expect("a read error in the tail refuses the open");
+        .expect_err("a read error in the tail refuses the open");
     let message = error.to_string();
     assert!(
         message.contains("shard 0:") && message.contains("changed nothing in this shard"),
@@ -254,8 +252,7 @@ fn a_read_error_in_a_later_shard_leaves_that_shard_untouched() {
     let before = tree(&second_dir);
 
     let error = open_with_read_error_at(&serial, frames[8].offset, options(&root, 2))
-        .err()
-        .expect("a read error in the second shard refuses the open");
+        .expect_err("a read error in the second shard refuses the open");
     let message = error.to_string();
     assert!(
         message.contains("shard 1:") && message.contains("changed nothing in this shard"),

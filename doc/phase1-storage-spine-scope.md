@@ -597,6 +597,15 @@ That is a completed seal whose final unlink was lost, not a second copy of the d
 Recovery unlinks the stale active name and proceeds from the manifest; it must not replay
 those frames twice.
 
+**A shard holds at most `max_retained_segments` segments** (default 4,096; contract review
+2026-12-24-A). Phase 1 seals at every rotation, at every checkpoint that finds frames in the
+journal and at every reopen that does, and retires nothing, so the manifest's
+`retained_tail_ranges` only grows. The writer enforces the bound in one place: the first frame
+into an empty journal is refused with `LimitExceeded { limit: "max_retained_segments" }` once
+the manifest names that many, because that journal would have to become one more. No seal is
+ever refused, and recovery does not enforce the bound. A shard at the ceiling is full until
+Phase 4 can retire segments.
+
 Footer presence distinguishes sealed from active. `segment.rs` reads a sealed segment by
 offset table plus bounded `pread`, with an LRU open-fd cache under a configured ceiling.
 It can also read an unsealed journal by forward scan, which is what recovery uses.

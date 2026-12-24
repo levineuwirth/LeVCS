@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Levi Neuwirth
+// SPDX-License-Identifier: Apache-2.0
+
 //! Instance HTTP server.
 //!
 //! Hosts repositories under a configured root directory. Each repository
@@ -340,7 +343,9 @@ impl AppState {
             in_flight: Arc::new(Semaphore::new(l.max_in_flight)),
             pushes: Arc::new(Semaphore::new(l.max_concurrent_pushes)),
             transfers: Arc::new(Semaphore::new(l.max_concurrent_transfers)),
-            proved: Arc::new(Mutex::new(ChainVerifier::bounded(MAX_PROVED, MAX_CHAIN))),
+            proved: Arc::new(Mutex::new(
+                ChainVerifier::bounded(MAX_PROVED, MAX_CHAIN).as_history(),
+            )),
             config: Arc::new(config),
         }
     }
@@ -1041,13 +1046,18 @@ enum Readers {
 }
 
 /// Who may read `repo`: its current authority's `public_read`, with that
-/// authority proved back to the genesis the id pins. Decided under the
-/// repository's lock, where no push is part way. A transaction record found
-/// even so is one a recovery could not roll back, and the authority it would
-/// replace decides: a change to `current` is not in effect until its push
-/// has landed. Fails closed: an authority that is missing, unreadable or
-/// unproved, and a `public_read` that is neither true nor false, let no one
-/// read.
+/// authority proved back to the genesis the id pins, as `verify_history`
+/// proves one: every step, every signature on every authority in the chain,
+/// and an owner on every successor. It was proved by its steps alone, and
+/// an authority `verify` and `admit` reject then decided who was sent the
+/// repository.
+///
+/// Decided under the repository's lock, where no push is part way. A
+/// transaction record found even so is one a recovery could not roll back,
+/// and the authority it would replace decides: a change to `current` is not
+/// in effect until its push has landed. Fails closed: an authority that is
+/// missing, unreadable or unproved, and a `public_read` that is neither true
+/// nor false, let no one read.
 fn readers(s: &AppState, repo: &RepoId) -> Result<Readers, String> {
     let refs = levcs_core::Refs::new(s.repo_dir(repo).join(".levcs"));
     let pending = levcs_core::ref_tx::RefStore::pending(&refs)
@@ -1395,10 +1405,8 @@ fn decode_push(s: &AppState, key: &PublicKey, body: &[u8]) -> Result<Pushed, Api
             manifest.updates.len()
         )));
     }
-    // §4.3: release-mode instances accept only release ref updates.
-    // Inter-release commits are not stored — `refs/branches/*` updates
-    // would require us to keep the commit chain. Reject early so the
-    // client gets a clear message before any object lands in the store.
+    // §4.3: release mode restricts ref updates. Objects in an admitted
+    // release pack can include the released commit and its ancestors.
     if s.config.storage_mode() == StorageMode::Release {
         for u in &manifest.updates {
             if !u.r#ref.starts_with("refs/releases/") {

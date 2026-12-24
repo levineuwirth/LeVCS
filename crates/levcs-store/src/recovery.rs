@@ -2804,6 +2804,18 @@ fn recovery_generations_for_journal(
         .saturating_mul(per_manifest)
         .max(64);
     let mut inspected = 0usize;
+    // The budget is for what a scan cannot predict: orphans, retired runs not
+    // yet swept, the residue of interrupted seals. A segment the selected
+    // manifest names is none of those. Phase 1 retires no segment, so their
+    // number grows for the life of the shard, and counting them here made a
+    // store unopenable for having checkpointed often enough. The writer
+    // bounds them, at `max_retained_segments`, where a bound can be refused
+    // cleanly. They are still read below: each occupies a logical generation.
+    let named_segments: BTreeSet<&str> = selection
+        .iter()
+        .flat_map(|selection| &selection.manifest.retained_tail_ranges)
+        .map(|range| range.filename.as_str())
+        .collect();
     // Two questions, two answers. A single maximum over all three namespaces —
     // manifest generations, segment logical generations, index-run identities —
     // is what conflated them: an index run's manifest moved a number the sealed
@@ -2835,23 +2847,23 @@ fn recovery_generations_for_journal(
             if path.extension().and_then(|value| value.to_str()) != Some(extension) {
                 continue;
             }
-            inspected = inspected.saturating_add(1);
-            if inspected > budget {
-                return Err(StoreError::LimitExceeded {
-                    limit: "recovery_generation_artifacts",
-                    observed: inspected as u64,
-                    allowed: budget as u64,
-                });
+            let name = path.file_name().and_then(|value| value.to_str());
+            if !(extension == "seg" && name.is_some_and(|name| named_segments.contains(name))) {
+                inspected = inspected.saturating_add(1);
+                if inspected > budget {
+                    return Err(StoreError::LimitExceeded {
+                        limit: "recovery_generation_artifacts",
+                        observed: inspected as u64,
+                        allowed: budget as u64,
+                    });
+                }
             }
-            let name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| {
-                    StoreError::Corruption(format!(
-                        "immutable artifact name {} is not UTF-8",
-                        path.display()
-                    ))
-                })?;
+            let name = name.ok_or_else(|| {
+                StoreError::Corruption(format!(
+                    "immutable artifact name {} is not UTF-8",
+                    path.display()
+                ))
+            })?;
             let stem = name.strip_suffix(&format!(".{extension}")).ok_or_else(|| {
                 StoreError::Corruption(format!(
                     "immutable artifact {} has an invalid extension",

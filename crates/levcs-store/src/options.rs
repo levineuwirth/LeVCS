@@ -54,6 +54,21 @@ pub struct StoreOptions {
     // --- journal and segments -------------------------------------------
     pub journal_preallocate_bytes: u64,
     pub segment_max_bytes: u64,
+    /// The most sealed segments one shard's manifest may name. Phase 1 seals
+    /// a segment at every rotation, at every checkpoint that finds frames in
+    /// the journal and at every reopen that does, and retires none (segment
+    /// compaction is Phase 4), so this is a shard's capacity: with the
+    /// default `segment_max_bytes`, 1 TiB of full segments.
+    ///
+    /// The writer enforces it and recovery does not. The first frame into an
+    /// empty journal is refused with `LimitExceeded` once the manifest names
+    /// this many, because that journal would have to be sealed into one more;
+    /// every seal after that, recovery's included, uses a slot reserved by
+    /// that admission. So a root the writer made always reopens, and lowering
+    /// the value leaves a shard full, not unopenable. A full shard stays full
+    /// until segments can be retired: the refusal is not one to retry.
+    /// Contract review 2026-12-24-A.
+    pub max_retained_segments: u32,
     pub manifest_retain: u32,
     pub open_segment_fd_cache: u32,
     pub store_directory_attributes: StoreDirectoryAttributes,
@@ -133,6 +148,7 @@ impl Default for StoreOptions {
             max_group_idle: Duration::from_millis(1),
             journal_preallocate_bytes: 256 * 1024 * 1024,
             segment_max_bytes: 256 * 1024 * 1024,
+            max_retained_segments: 4096,
             manifest_retain: 4,
             open_segment_fd_cache: 256,
             store_directory_attributes: StoreDirectoryAttributes::Unchecked,
@@ -219,6 +235,10 @@ impl StoreOptions {
             "max_group_transactions must be nonzero"
         );
         require!(self.max_group_bytes >= 1, "max_group_bytes must be nonzero");
+        require!(
+            self.max_retained_segments >= 1,
+            "max_retained_segments must be nonzero, or no journal may take a frame"
+        );
         require!(
             self.manifest_retain >= 2,
             "manifest_retain must be at least 2 so recovery has a predecessor \
@@ -483,6 +503,15 @@ mod tests {
         let mut o = valid();
         o.replay_retention_micros = 2 * o.clock_skew_micros + o.timer_resolution_micros;
         o.validate().expect("the boundary value is legal");
+    }
+
+    #[test]
+    fn a_segment_ceiling_of_zero_is_refused() {
+        let mut o = valid();
+        o.max_retained_segments = 0;
+        assert!(o.validate().is_err());
+        o.max_retained_segments = 1;
+        o.validate().expect("one segment is a legal, small shard");
     }
 
     #[test]

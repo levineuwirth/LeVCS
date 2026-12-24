@@ -1883,6 +1883,72 @@ The integration suite's `cleanup_is_deferred_and_names_its_deliverable` is repla
 deleted — the distinction it stood for, that "nothing to do" and "cannot answer yet" are
 different results, is now asserted the other way round at the public surface.
 
+##### Contract review 2026-12-24-A
+
+`options.rs`, the writer's admission in `engine.rs`, and recovery's generation-artifact scan.
+Requested by the 2026-12-24 code-health audit, whose leading store finding was that a root
+stops reopening once it has sealed enough segments.
+
+**What was wrong.** Phase 1 seals a segment at every rotation, at every checkpoint that finds
+frames in the journal, and at every reopen that does. It retires none: segment compaction is
+Phase 4, and every manifest names every segment back to sequence 0. Recovery's scan of
+`segments/` and `indexes/` counted each `.seg` and `.idx` against a budget of
+`manifest_retain × (max_index_runs + checkpoint_retain + 16)`, floored at 64, which is 328 at
+the defaults. That budget was written for what a scan cannot predict (orphans, retired runs not
+yet swept, the residue of an interrupted seal) and it was also being charged for the store's own
+data. So the number of seals a root could survive was fixed, small, and enforced only by the
+next `open` failing.
+
+Run during the audit: `store-bench` for 75 seconds with a checkpoint every 10 ms wrote a root
+that would not reopen, `recovery_generation_artifacts (329 > 328)`; 30 seconds of the same left
+220 segments and reopened. Not run, by arithmetic from scope 8.2: one P2 campaign writes about
+226 GB of journal, about 840 segments of 256 MiB if one shard takes it, and two of the four
+frozen topologies have `repositories = 1`, which is one shard. Rotation alone crosses 328.
+
+**The ruling** (the author, 2026-12-24). An explicit ceiling the writer enforces, in place of
+raising recovery's budget or bringing segment compaction forward. `max_retained_segments`,
+default 4,096 per shard: 1 TiB of full segments at the default `segment_max_bytes`. A shard at
+its ceiling is full.
+
+**One check, and why only one.** The invariant is that the segments the manifest names, plus
+one if the journal holds a frame, never exceed the ceiling. `sequence_into_frame` refuses the
+first frame into an empty journal when the manifest already names `max_retained_segments`,
+with `LimitExceeded { limit: "max_retained_segments" }`. That is where a refusal is clean:
+nothing is appended and nothing is marked `Resolving`. Refusing at a seal is not available. A
+checkpoint that could not seal would leave its frames outside the manifest, a rotation that
+could not would wedge the shard on a full journal, and a reopen that could not would not open.
+Each of those now spends a slot counted when its journal took its first frame.
+
+It is `LimitExceeded` and not `Overloaded` because nothing in Phase 1 lowers the count: a retry
+meets the same answer. `StoreError` is unchanged; the limit name is new. The instance does not
+link the store yet. When it does, it must answer this limit as the repository's shard being
+full, not as a condition to retry.
+
+**Recovery.** The budget keeps its formula and stops counting a `.seg` the selected manifest
+names. Those files are still opened, because each occupies a logical generation the scan needs.
+Recovery does not enforce the ceiling, so the writer is the only thing that can make a root
+too large and a lowered ceiling leaves a shard full, not unopenable.
+
+**Tests,** each failing before the change:
+`a_store_that_checkpoints_stays_reopenable_past_the_artifact_scan_budget` (70 checkpoints
+against the floor of 64),
+`a_shard_at_its_segment_ceiling_refuses_the_first_frame_of_a_new_journal`,
+`a_reopen_seals_the_journal_whose_segment_was_reserved`, and
+`lowering_the_segment_ceiling_leaves_a_shard_full_not_unopenable`.
+
+**Not covered.**
+
+- Descriptors. Every retained segment holds an open file for the life of the engine, so a root
+  needs `shard_count × max_retained_segments` descriptors at the limit, beside everything else.
+  The store does not check the process limit. The harness precheck and a retained-segment
+  figure in the bundle follow separately; `StoreEngine::retained_segments` is here for them.
+- Reopen cost. The scan opens every segment to read its footer, named or not, so reopening is
+  linear in retained segments. Not measured.
+- The segment lookup in `roots.rs` is linear in retained segments. It goes with the
+  measurement work, not with this.
+- A store that rotates and never checkpoints. By reading, recovery then replays every retained
+  range, and `max_replay_bytes` (8 GiB) is met long before this ceiling. That limit is
+  unchanged, and this was not run.
 ##### Contract review 2026-11-02-D
 
 `sys.rs`, the lead-owned durability funnel (scope 2.3), with the crash driver and the Wave B

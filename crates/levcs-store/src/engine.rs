@@ -589,6 +589,26 @@ impl StoreEngine {
             unsealed_delta_layers: root.index().delta_layer_count() as u64,
         }
     }
+
+    /// How many sealed segments each shard's current manifest names, in shard
+    /// order: what `StoreOptions::max_retained_segments` is a ceiling on. A
+    /// shard whose count has reached it is full.
+    pub fn retained_segments(&self) -> Vec<u64> {
+        let root = self.shared.committed.load();
+        (0..self.shared.shard_count)
+            .map(|shard| retained_segments_of(&root, shard).unwrap_or(0))
+            .collect()
+    }
+}
+
+/// The segments the newest manifest generation `root` retains for `shard`
+/// names, or `None` if it retains none for that shard.
+fn retained_segments_of(root: &CommittedRoot, shard: u16) -> Option<u64> {
+    root.retained_generations()
+        .iter()
+        .filter(|(id, _)| id.shard_index == shard)
+        .max_by_key(|(id, _)| id.manifest_generation)
+        .map(|(_, generation)| generation.segments.len() as u64)
 }
 
 /// Sealed runs and unsealed backlog, as of one committed root.
@@ -2592,6 +2612,32 @@ impl ShardWriter {
         let payload = sequenced.payload.encode_canonical()?;
         let payload_len = payload.len() as u64;
         let total_len = frame_total_len(payload_len);
+
+        // The segment ceiling, and the only place it is enforced. A journal
+        // that holds a frame is sealed into a segment sooner or later — by a
+        // rotation, a checkpoint, or the next reopen — and none of those can
+        // be refused: a checkpoint that could not seal would leave its frames
+        // outside the manifest, and a reopen that could not would not open.
+        // So the slot is taken here, when an empty journal is about to stop
+        // being empty, and every seal afterwards spends a slot already
+        // counted. Frames of one group are sequenced against the same empty
+        // journal and get the same answer, since nothing is sealed between
+        // them. Before anything is marked `Resolving`, so the refusal is a
+        // clean pre-append condition; and `LimitExceeded`, not `Overloaded`,
+        // because nothing in Phase 1 retires a segment and a retry meets the
+        // same count.
+        if self.journal.last_appended_shard_sequence().is_none() {
+            let allowed = u64::from(self.shared.options.max_retained_segments);
+            let retained =
+                retained_segments_of(&self.shared.committed.load(), self.shard_index).unwrap_or(0);
+            if retained >= allowed {
+                return Err(StoreError::LimitExceeded {
+                    limit: "max_retained_segments",
+                    observed: retained.saturating_add(1),
+                    allowed,
+                });
+            }
+        }
 
         // Two independent rotation triggers, and the second is not implied by
         // the first. A group that no longer fits the preallocated file must
@@ -9179,6 +9225,185 @@ mod index_maintenance_tests {
         }
         StoreEngine::open(configure())
             .expect("a long-compacting store must stay inside the artifact-scan budget");
+    }
+
+    /// How many sealed segments the shard's directory holds.
+    fn segment_files(root: &Path, shard: u16) -> usize {
+        std::fs::read_dir(shard_paths(root, shard).segments())
+            .expect("list segments")
+            .filter_map(|entry| entry.expect("dir entry").file_name().into_string().ok())
+            .filter(|name| name.ends_with(".seg"))
+            .count()
+    }
+
+    /// Every checkpoint that finds frames in the journal seals a segment, and
+    /// Phase 1 retires none, so the segments a manifest names grow for the
+    /// life of the shard. The generation-artifact scan counted each of them
+    /// against a budget sized for unreclaimed garbage, and a store that had
+    /// done nothing but checkpoint stopped reopening: seventy checkpoints
+    /// here against the budget's floor of sixty-four. A segment the manifest
+    /// names is not garbage, and the scan no longer budgets it.
+    #[test]
+    fn a_store_that_checkpoints_stays_reopenable_past_the_artifact_scan_budget() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let namespace = NamespaceId([0x5B; 32]);
+        let configure = || {
+            let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
+            // max_manifest_candidates (manifest_retain) times
+            // (max_index_runs + checkpoint_retain + 16) is 52, under the
+            // budget's floor of 64.
+            options.max_index_runs = 8;
+            options.max_open_index_runs = 8;
+            options.manifest_retain = 2;
+            options
+        };
+        {
+            let engine = StoreEngine::open(configure()).expect("open a fresh root");
+            block_on(engine.submit(create_transaction(namespace, 2))).expect("create");
+            for round in 0u8..70 {
+                push_groups(&engine, namespace, 0x10 + round, 1);
+                drop(engine.checkpoint().expect("checkpoint"));
+            }
+            let segments = segment_files(temporary.path(), 0);
+            assert!(
+                segments > 64,
+                "{segments} segments: the budget was never approached and this test \
+                 asserts nothing"
+            );
+        }
+        StoreEngine::open(configure())
+            .expect("a store that only checkpointed must reopen, however many segments it sealed");
+    }
+
+    fn assert_segment_ceiling(result: Result<CommitReceipt, StoreError>, allowed: u64) {
+        match result {
+            Err(StoreError::LimitExceeded {
+                limit,
+                observed,
+                allowed: ceiling,
+            }) => {
+                assert_eq!(limit, "max_retained_segments");
+                assert_eq!(ceiling, allowed);
+                assert!(
+                    observed > allowed,
+                    "observed counts the segment the refused frame's journal would become"
+                );
+            }
+            other => panic!("expected the segment ceiling's refusal, got {other:?}"),
+        }
+    }
+
+    /// The writer is what keeps a shard within `max_retained_segments`: the
+    /// first frame into an empty journal is refused once the manifest names
+    /// that many segments, because that frame's journal would have to be
+    /// sealed into one more. The refusal is the shard being full, it is clean,
+    /// and the root reopens and still refuses.
+    #[test]
+    fn a_shard_at_its_segment_ceiling_refuses_the_first_frame_of_a_new_journal() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let namespace = NamespaceId([0x5C; 32]);
+        let configure = || {
+            let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
+            options.max_retained_segments = 3;
+            options
+        };
+        {
+            let engine = StoreEngine::open(configure()).expect("open a fresh root");
+            block_on(engine.submit(create_transaction(namespace, 2))).expect("create");
+            drop(engine.checkpoint().expect("checkpoint"));
+            for blob in [0x10u8, 0x11] {
+                push_groups(&engine, namespace, blob, 1);
+                drop(engine.checkpoint().expect("checkpoint"));
+            }
+            assert_eq!(segment_files(temporary.path(), 0), 3);
+            assert_segment_ceiling(
+                block_on(engine.submit(push_transaction(namespace, 0x12, 0x12, None))),
+                3,
+            );
+            // Refused before anything was appended: a checkpoint has nothing
+            // to seal and makes no fourth segment.
+            drop(
+                engine
+                    .checkpoint()
+                    .expect("a checkpoint with nothing to seal"),
+            );
+            assert_eq!(segment_files(temporary.path(), 0), 3);
+        }
+        let engine = StoreEngine::open(configure()).expect("a full shard reopens");
+        assert_eq!(segment_files(temporary.path(), 0), 3);
+        assert_segment_ceiling(
+            block_on(engine.submit(push_transaction(namespace, 0x13, 0x13, None))),
+            3,
+        );
+    }
+
+    /// A journal's eventual segment is reserved when the journal takes its
+    /// first frame, so nothing that seals later needs a refusal of its own.
+    /// Here the last slot is taken by a journal that is never checkpointed;
+    /// the reopen seals it, which brings the shard to its ceiling and not
+    /// past it, and the reopen after that finds nothing to refuse.
+    #[test]
+    fn a_reopen_seals_the_journal_whose_segment_was_reserved() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let namespace = NamespaceId([0x5D; 32]);
+        let configure = || {
+            let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
+            options.max_retained_segments = 3;
+            options
+        };
+        {
+            let engine = StoreEngine::open(configure()).expect("open a fresh root");
+            block_on(engine.submit(create_transaction(namespace, 2))).expect("create");
+            drop(engine.checkpoint().expect("checkpoint"));
+            push_groups(&engine, namespace, 0x10, 1);
+            drop(engine.checkpoint().expect("checkpoint"));
+            assert_eq!(segment_files(temporary.path(), 0), 2);
+            // The third slot is reserved by the first of these; the rest ride
+            // in the same journal.
+            push_groups(&engine, namespace, 0x20, 3);
+        }
+        {
+            let engine = StoreEngine::open(configure()).expect("reopen seals the journal");
+            assert_eq!(segment_files(temporary.path(), 0), 3);
+            assert_segment_ceiling(
+                block_on(engine.submit(push_transaction(namespace, 0x30, 0x30, None))),
+                3,
+            );
+        }
+        StoreEngine::open(configure()).expect("and reopens again");
+        assert_eq!(segment_files(temporary.path(), 0), 3);
+    }
+
+    /// The ceiling binds the writer and never the reader. A root holding more
+    /// segments than a lowered ceiling allows opens, and is full.
+    #[test]
+    fn lowering_the_segment_ceiling_leaves_a_shard_full_not_unopenable() {
+        let serial = writer_serial();
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let namespace = NamespaceId([0x5E; 32]);
+        let configure = |ceiling: u32| {
+            let mut options = sealing_options(&serial, temporary.path(), 4_000_000);
+            options.max_retained_segments = ceiling;
+            options
+        };
+        {
+            let engine = StoreEngine::open(configure(8)).expect("open a fresh root");
+            block_on(engine.submit(create_transaction(namespace, 2))).expect("create");
+            drop(engine.checkpoint().expect("checkpoint"));
+            for blob in 0x10u8..0x13 {
+                push_groups(&engine, namespace, blob, 1);
+                drop(engine.checkpoint().expect("checkpoint"));
+            }
+            assert_eq!(segment_files(temporary.path(), 0), 4);
+        }
+        let engine = StoreEngine::open(configure(2)).expect("opens under a lower ceiling");
+        assert_segment_ceiling(
+            block_on(engine.submit(push_transaction(namespace, 0x20, 0x20, None))),
+            2,
+        );
     }
 
     /// Compaction may not reclaim what a recovery reported. A reclaimed run's

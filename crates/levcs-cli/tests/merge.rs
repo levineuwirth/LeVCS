@@ -410,9 +410,15 @@ fn merge_local_toml_promotion_is_rejected() {
     assert_eq!(run(&["track", "--all"], &work, &xdg).0, 0);
     assert_eq!(run(&["commit", "-m", "base"], &work, &xdg).0, 0);
     assert_eq!(run(&["branch", "--create", "f"], &work, &xdg).0, 0);
+    // Both sides move, so the merge is three-way and has to pick a handler:
+    // a branch merely behind or ahead of main never reads the merge config.
+    assert_eq!(run(&["branch", "--switch", "f"], &work, &xdg).0, 0);
     std::fs::write(work.join("note.txt"), b"y\n").unwrap();
     assert_eq!(run(&["commit", "-m", "f"], &work, &xdg).0, 0);
     assert_eq!(run(&["branch", "--switch", "main"], &work, &xdg).0, 0);
+    std::fs::write(work.join("other.txt"), b"z\n").unwrap();
+    assert_eq!(run(&["track", "--all"], &work, &xdg).0, 0);
+    assert_eq!(run(&["commit", "-m", "main"], &work, &xdg).0, 0);
 
     // Repo: textual. Local tries to select tree-sitter:rust instead.
     std::fs::write(
@@ -627,4 +633,131 @@ fn merges_over_merge_commits_reconcile_files_only() {
     );
     assert_eq!(std::fs::read(work.join("b.txt")).unwrap(), b"b later\n");
     ok(&["verify"]);
+}
+
+/// Write `name`, track it, and commit.
+fn commit_file(work: &Path, xdg: &Path, name: &str, content: &str, message: &str) {
+    std::fs::write(work.join(name), content).unwrap();
+    let (code, _, e) = run(&["track", "--all"], work, xdg);
+    assert_eq!(code, 0, "track {name}: {e}");
+    let (code, _, e) = run(&["commit", "-m", message], work, xdg);
+    assert_eq!(code, 0, "commit {message}: {e}");
+}
+
+fn switch(work: &Path, xdg: &Path, branch: &str) {
+    let (code, _, e) = run(&["branch", "--switch", branch], work, xdg);
+    assert_eq!(code, 0, "switch to {branch}: {e}");
+}
+
+fn create_branch(work: &Path, xdg: &Path, branch: &str) {
+    let (code, _, e) = run(&["branch", "--create", branch], work, xdg);
+    assert_eq!(code, 0, "create {branch}: {e}");
+}
+
+/// The base of a merge is the nearest common ancestor, whatever the order
+/// of a merge commit's parents on the other side.
+///
+/// History: `R - A1 - A2` on main, where A1 changes `f.txt` and A2 changes
+/// it back. `feature` leaves main at A1; `side` leaves it at R. `feature`
+/// merges `side`, so its tip has parents `[F1, S1]`. Merging `feature` into
+/// main has two common ancestors, A1 and R, and A1 is the base. With R as
+/// the base, `f.txt` looks changed by theirs alone (base and ours agree),
+/// and the merge silently undoes A2's revert.
+#[test]
+fn merge_base_is_the_nearest_common_ancestor() {
+    let (work, xdg) = init_repo();
+    commit_file(&work, &xdg, "f.txt", "v0\n", "R");
+    create_branch(&work, &xdg, "side");
+    commit_file(&work, &xdg, "f.txt", "v1\n", "A1");
+    create_branch(&work, &xdg, "feature");
+    commit_file(&work, &xdg, "f.txt", "v0\n", "A2: revert A1");
+
+    switch(&work, &xdg, "side");
+    commit_file(&work, &xdg, "s.txt", "side\n", "S1");
+
+    switch(&work, &xdg, "feature");
+    commit_file(&work, &xdg, "g.txt", "feature\n", "F1");
+    let (code, _, e) = run(&["merge", "side"], &work, &xdg);
+    assert_eq!(code, 0, "merge side into feature: {e}");
+    let (code, _, e) = run(&["commit", "-m", "M: merge side"], &work, &xdg);
+    assert_eq!(code, 0, "commit the merge on feature: {e}");
+
+    switch(&work, &xdg, "main");
+    assert_eq!(std::fs::read_to_string(work.join("f.txt")).unwrap(), "v0\n");
+    let (code, _, e) = run(&["merge", "feature"], &work, &xdg);
+    assert_eq!(code, 0, "merge feature into main: {e}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("f.txt")).unwrap(),
+        "v0\n",
+        "A2 reverted A1 after feature left main; the merge must keep the revert"
+    );
+    assert!(work.join("g.txt").is_file());
+    assert!(work.join("s.txt").is_file());
+}
+
+/// Merging something HEAD already contains is "already up to date": no
+/// merge state is written, and the next commit is not a merge commit.
+#[test]
+fn merging_an_ancestor_of_head_is_already_up_to_date() {
+    let (work, xdg) = init_repo();
+    commit_file(&work, &xdg, "a.txt", "one\n", "first");
+    create_branch(&work, &xdg, "old");
+    commit_file(&work, &xdg, "b.txt", "two\n", "second");
+
+    let (code, o, e) = run(&["merge", "old"], &work, &xdg);
+    assert_eq!(code, 0, "merge old: {e}");
+    assert!(
+        e.contains("already up to date"),
+        "expected an up-to-date message; stdout {o:?}, stderr {e:?}"
+    );
+    for name in ["MERGE_HEAD", "MERGE_BASE", "merge-record"] {
+        assert!(
+            !work.join(".levcs").join(name).exists(),
+            "{name} written for a merge with nothing to merge"
+        );
+    }
+}
+
+/// Two branches that have each merged the other's earlier tip have two
+/// nearest common ancestors. The merge picks one, the same one each time,
+/// and says that it chose.
+#[test]
+fn criss_cross_merge_picks_one_base_and_says_so() {
+    let (work, xdg) = init_repo();
+    commit_file(&work, &xdg, "r.txt", "root\n", "R");
+    create_branch(&work, &xdg, "b");
+    commit_file(&work, &xdg, "a.txt", "a\n", "A");
+    create_branch(&work, &xdg, "a-tip");
+
+    switch(&work, &xdg, "b");
+    commit_file(&work, &xdg, "b.txt", "b\n", "B");
+    create_branch(&work, &xdg, "b-tip");
+
+    switch(&work, &xdg, "main");
+    assert_eq!(run(&["merge", "b-tip"], &work, &xdg).0, 0);
+    assert_eq!(run(&["commit", "-m", "M1"], &work, &xdg).0, 0);
+    commit_file(&work, &xdg, "m.txt", "main\n", "after M1");
+
+    switch(&work, &xdg, "b");
+    assert_eq!(run(&["merge", "a-tip"], &work, &xdg).0, 0);
+    assert_eq!(run(&["commit", "-m", "M2"], &work, &xdg).0, 0);
+    commit_file(&work, &xdg, "n.txt", "b side\n", "after M2");
+
+    switch(&work, &xdg, "main");
+    let (code, _, e) = run(&["merge", "b"], &work, &xdg);
+    assert_eq!(code, 0, "criss-cross merge: {e}");
+    assert!(
+        e.contains("2 nearest common ancestors"),
+        "the choice between two bases should be reported: {e}"
+    );
+    let base = std::fs::read_to_string(work.join(".levcs/MERGE_BASE")).unwrap();
+
+    // The same question asked again has the same answer.
+    assert_eq!(run(&["merge", "--abort"], &work, &xdg).0, 0);
+    assert_eq!(run(&["merge", "b"], &work, &xdg).0, 0);
+    assert_eq!(
+        std::fs::read_to_string(work.join(".levcs/MERGE_BASE")).unwrap(),
+        base
+    );
+    assert!(work.join("n.txt").is_file());
 }

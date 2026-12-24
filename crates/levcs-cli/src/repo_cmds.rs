@@ -2095,6 +2095,9 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         .branch
         .clone()
         .ok_or_else(|| anyhow!("missing branch to merge"))?;
+    // Checked before any work: an up-to-date merge and a fast-forward return
+    // without reaching the report, and a bad value is bad for them too.
+    let json_mode = is_json(&args.format)?;
     let (repo, _lock) = open_repo_locked()?;
     clear_stale_merge_state(&repo)?;
     if repo.levcs_dir.join("MERGE_HEAD").exists() {
@@ -2122,8 +2125,16 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         return Ok(());
     }
 
-    let base_id = find_common_ancestor(&repo, head, theirs_id)?
+    let base_id = merge_base(&repo, head, theirs_id)?
         .ok_or_else(|| anyhow!("no common ancestor between {head} and {theirs_id}"))?;
+
+    // Theirs is behind HEAD: everything it holds is already here. Going on
+    // would write merge state and make the next commit a merge commit whose
+    // second parent HEAD already contains.
+    if base_id == theirs_id {
+        eprintln!("already up to date.");
+        return Ok(());
+    }
 
     // Fast-forward: HEAD is an ancestor of theirs, no merge commit needed.
     if base_id == head {
@@ -2201,7 +2212,6 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         .cloned()
         .collect();
 
-    let json_mode = is_json(&args.format)?;
     let mut auto_resolved = 0usize;
     let mut conflict_count = 0usize;
     let mut merged_files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -2970,7 +2980,7 @@ fn merge_explain() -> Result<()> {
         }
         let ours_commit = Commit::from_signed(&repo.read_signed(head_commit.parents[0])?)?;
         let theirs_commit = Commit::from_signed(&repo.read_signed(head_commit.parents[1])?)?;
-        let base_id = find_common_ancestor(&repo, head_commit.parents[0], head_commit.parents[1])?;
+        let base_id = merge_base(&repo, head_commit.parents[0], head_commit.parents[1])?;
         let base_tree = match base_id {
             Some(id) => Some(Commit::from_signed(&repo.read_signed(id)?)?.tree),
             None => None,
@@ -3187,35 +3197,59 @@ fn merge_review() -> Result<()> {
     Ok(())
 }
 
-fn find_common_ancestor(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
-    let mut a_anc: HashSet<ObjectId> = HashSet::new();
-    let mut stack = vec![a];
+/// The merge bases of `a` and `b`: every common ancestor that no other
+/// common ancestor descends from, with the one a merge uses first.
+///
+/// One is the usual answer. Two or more is a criss-cross, each side having
+/// merged an earlier tip of the other; the order is then fixed by the
+/// commits themselves (newest first, then by id), so the same two commits
+/// always give the same first base. Empty means unrelated histories.
+///
+/// A commit that cannot be read is an error. Skipping it would shorten the
+/// ancestry in silence and hand back an older base, which a three-way merge
+/// cannot tell from the right one.
+fn merge_bases(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Vec<ObjectId>> {
+    let of_a = commit_and_ancestors(repo, a)?;
+    let of_b = commit_and_ancestors(repo, b)?;
+    let mut nearest: HashSet<ObjectId> = of_a.intersection(&of_b).copied().collect();
+
+    // Whatever a common ancestor reaches through its parents is behind it,
+    // so it is not nearest. A common ancestor's ancestors are all common,
+    // so this walk stays inside the set it prunes.
+    let mut stack = Vec::new();
+    for id in &nearest {
+        stack.extend(Commit::from_signed(&repo.read_signed(*id)?)?.parents);
+    }
+    let mut behind: HashSet<ObjectId> = HashSet::new();
     while let Some(id) = stack.pop() {
-        if !a_anc.insert(id) {
+        if !behind.insert(id) {
             continue;
         }
-        if let Ok(s) = repo.read_signed(id) {
-            if let Ok(c) = Commit::from_signed(&s) {
-                stack.extend(c.parents);
-            }
-        }
+        stack.extend(Commit::from_signed(&repo.read_signed(id)?)?.parents);
     }
-    let mut stack = vec![b];
-    let mut visited: HashSet<ObjectId> = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        if a_anc.contains(&id) {
-            return Ok(Some(id));
-        }
-        if let Ok(s) = repo.read_signed(id) {
-            if let Ok(c) = Commit::from_signed(&s) {
-                stack.extend(c.parents);
-            }
-        }
+    nearest.retain(|id| !behind.contains(id));
+
+    let mut ordered = Vec::with_capacity(nearest.len());
+    for id in nearest {
+        let commit = Commit::from_signed(&repo.read_signed(id)?)?;
+        ordered.push((std::cmp::Reverse(commit.timestamp_micros), id));
     }
-    Ok(None)
+    ordered.sort();
+    Ok(ordered.into_iter().map(|(_, id)| id).collect())
+}
+
+/// The base a merge of `a` and `b` uses: the first of [`merge_bases`], with
+/// a line on stderr when there was a choice to make.
+fn merge_base(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+    let bases = merge_bases(repo, a, b)?;
+    if bases.len() > 1 {
+        eprintln!(
+            "note: {} nearest common ancestors (the histories cross); using {} as the base",
+            bases.len(),
+            bases[0]
+        );
+    }
+    Ok(bases.first().copied())
 }
 
 pub fn release(args: ReleaseArgs) -> Result<()> {

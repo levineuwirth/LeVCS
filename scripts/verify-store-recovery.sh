@@ -247,6 +247,13 @@ while [ "$cycle" -lt "$cycles" ]; do
   total_adopted=$((total_adopted + ${adopted:-0}))
   total_acked=$((total_acked + ${acked:-0}))
   completed=$((completed + 1))
+  # The acknowledgment journal is created when the child opens it, so a kill
+  # after that and before the first acknowledgment leaves a file with nothing
+  # in it. That cycle recovered a root and is checked like any other, but it
+  # acknowledged nothing and is counted with the ones that have no file.
+  if [ "${acked:-0}" = "0" ]; then
+    cycles_with_no_acks=$((cycles_with_no_acks + 1))
+  fi
 
   if [ "${loss:-0}" != "0" ] || [ "${torn:-0}" != "0" ] || [ "$repeated" != "0" ] \
      || [ "$reconcile_status" != "0" ]; then
@@ -421,6 +428,14 @@ exit_code=0
 [ "$total_acknowledged_loss" -ne 0 ] && exit_code=1
 [ "$total_torn" -ne 0 ] && exit_code=1
 [ "$total_repeated" -ne 0 ] && exit_code=1
+# Zero acknowledged loss over zero acknowledgments is true of any store. A run
+# asked for cycles whose kills all landed before the first acknowledgment has
+# not tested acknowledged recovery, and does not pass as though it had.
+if [ "$cycles" -gt 0 ] && [ "$total_acked" -eq 0 ]; then
+  echo "no cycle acknowledged an operation before it was killed, so acknowledged" >&2
+  echo "recovery was not tested: $cycles_with_no_acks of $completed cycle(s) acknowledged nothing" >&2
+  exit_code=1
+fi
 [ "$bundle_status" = "schema-invalid" ] && exit_code=1
 # A validation that silently does not run is the defect this section exists to
 # prevent, so an absent validator fails the run rather than passing it quietly.

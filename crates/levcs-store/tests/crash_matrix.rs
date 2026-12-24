@@ -1590,6 +1590,37 @@ fn a_directory_fsync_failure_during_seal_cannot_unmake_an_acknowledgment() {
     }
 }
 
+/// The child process drives the journal seam and nothing else. `--path submit`
+/// used to be accepted, build a root, and then fail with the exit code the
+/// driver reserves for a refusal by the store, so a caller could not tell
+/// "not wired" from "the store said no". It is a usage error now, in both
+/// subcommands, before anything is built.
+#[test]
+fn the_driver_refuses_the_submit_path_it_does_not_have_as_a_usage_error() {
+    for subcommand in ["append", "soak"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("root");
+        let output = std::process::Command::new(harness::DRIVER)
+            .arg(subcommand)
+            .arg("--root")
+            .arg(&root)
+            .args(["--shard", "0", "--shard-count", "1", "--create"])
+            .args(["--seed", "7", "--group-len", "2", "--point", "BeforeAppend"])
+            .arg("--ack-journal")
+            .arg(directory.path().join("ack.journal"))
+            .args(["--path", "submit"])
+            .output()
+            .expect("spawn the crash driver");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{subcommand}: {stderr}");
+        assert!(stderr.contains("not wired"), "{subcommand}: {stderr}");
+        assert!(
+            !root.exists(),
+            "{subcommand}: a refused path builds no root"
+        );
+    }
+}
+
 /// The one poisoning condition plan §5.2 names that `drive::faults` cannot arm
 /// on its own.
 ///

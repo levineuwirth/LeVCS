@@ -253,6 +253,32 @@ pub fn cleanup_temp(store: &ObjectStore) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The store takes in an object's exact bytes or nothing. A blob with a
+    /// byte appended is not a second object with the same content.
+    #[test]
+    fn an_object_with_bytes_after_its_framing_is_not_stored() {
+        let dir = std::env::temp_dir().join(format!(
+            "levcs-store-trailing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ObjectStore::new(&dir);
+        let blob = crate::object::frame_unsigned(ObjectType::Blob, b"content");
+        let id = store.write_raw(&blob).unwrap();
+        assert_eq!(store.read_object(id).unwrap().body, b"content");
+
+        let mut padded = blob.clone();
+        padded.push(b'x');
+        assert!(
+            store.write_raw(&padded).is_err(),
+            "the same blob with a byte appended was stored under a second id"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An object larger than a read may take is refused from its size,
     /// before it is read: here a sparse file of a terabyte, which a read
     /// of the whole would not finish.

@@ -2016,6 +2016,43 @@ fn recover_shard_under_lock(
                         }
                     }
                 }
+                // Whether anything lies past the stop, asked of the file.
+                // It used to be read off whether `quarantine_tail` had just
+                // written a record, and that function writes none for a tail
+                // whose first mebibyte is zero, for one it cannot read, and
+                // for one an earlier attempt already recorded; only the first
+                // of those can be a clean tail.
+                //
+                // The whole tail is read only where the answer decides
+                // something: a journal with no frame is kept as the active
+                // tail if it is clean and replaced if it is not. A journal
+                // with frames is replaced either way.
+                let whole_tail = if full_scan.frames.is_empty()
+                    && matches!(full_scan.stop, TailStop::NotAFrame)
+                {
+                    let content =
+                        crate::journal::tail_content(&file, &header, full_scan.stop_offset);
+                    // The rule `refuse_an_unrecoverable_scan` states, for the
+                    // part of the journal the frame scan does not reach: a
+                    // read error is the device failing a read and says
+                    // nothing about what is there.
+                    if content == crate::journal::TailContent::Unreadable
+                        && !config.accept_unreadable_journal_tail
+                    {
+                        return Err(StoreError::Io(Arc::new(std::io::Error::other(format!(
+                            "shard {shard}: reading the active journal {} failed past offset \
+                             {}; recovery changed nothing in this shard. A transient error \
+                             clears on the next open. If the device cannot be repaired, opening \
+                             with accept_unreadable_journal_tail replaces the journal, which is \
+                             preserved in quarantine",
+                            path.display(),
+                            full_scan.stop_offset
+                        )))));
+                    }
+                    Some(content)
+                } else {
+                    None
+                };
                 let record = if full_scan.stopped_early() {
                     crate::journal::quarantine_tail(
                         &layout.quarantine_dir(),
@@ -2028,7 +2065,32 @@ fn recover_shard_under_lock(
                     None
                 };
                 quarantined_bytes = record.as_ref().map(|record| record.bytes).unwrap_or(0);
-                report.quarantined = record.map(|record| record.path);
+                report.quarantined = match record {
+                    Some(record) => Some(record.path),
+                    // A record from an earlier attempt at this offset stands,
+                    // and the report still says where it is.
+                    None if full_scan.stopped_early() => {
+                        Some(crate::journal::quarantine_record_path(
+                            &layout.quarantine_dir(),
+                            &header,
+                            full_scan.stop_offset,
+                        ))
+                        .filter(|path| path.exists())
+                    }
+                    None => None,
+                };
+                let dirty_tail = match (&full_scan.stop, whole_tail) {
+                    (TailStop::NotAFrame, Some(content)) => {
+                        content != crate::journal::TailContent::Zero
+                    }
+                    (TailStop::NotAFrame, None) => report.quarantined.is_some(),
+                    (
+                        TailStop::Incomplete(_)
+                        | TailStop::ReadError
+                        | TailStop::EndOfPreallocation,
+                        _,
+                    ) => true,
+                };
                 // The frames a checkpoint of this journal already covers are
                 // in the checkpoint's state; the rest are replayed.
                 for scanned in full_scan.frames.iter().filter(|frame| frame.offset >= from) {
@@ -2054,16 +2116,12 @@ fn recover_shard_under_lock(
                 }
                 tail_stop_offset = match full_scan.stop {
                     TailStop::EndOfPreallocation => None,
-                    TailStop::NotAFrame => (quarantined_bytes > 0).then_some(full_scan.stop_offset),
+                    TailStop::NotAFrame => dirty_tail.then_some(full_scan.stop_offset),
                     TailStop::Incomplete(_) | TailStop::ReadError => Some(full_scan.stop_offset),
                 };
                 report.tail_stop = Some(full_scan.stop.clone());
 
-                let damaged = matches!(
-                    full_scan.stop,
-                    TailStop::Incomplete(_) | TailStop::ReadError | TailStop::EndOfPreallocation
-                ) || quarantined_bytes > 0;
-                let must_replace = damaged || !full_scan.frames.is_empty();
+                let must_replace = dirty_tail || !full_scan.frames.is_empty();
                 if must_replace {
                     report.preserved_journal = Some(preserve_crash_journal(
                         &path,

@@ -165,6 +165,108 @@ fn torn_first_frame_is_quarantined_and_replaced_without_an_empty_segment() {
     assert_eq!(journal.next_shard_sequence(), 0);
 }
 
+/// A journal with no complete frame whose first slot reads as zeros, and a
+/// complete frame `gap` bytes further on: scope 3.8 step 6's image, frame k
+/// lost and frame k+1 whole, with k the first frame. Returns the root uuid,
+/// the journal's path and its bytes.
+fn empty_journal_with_a_frame_past_a_gap(dir: &Path, gap: u64) -> ([u8; 16], PathBuf, Vec<u8>) {
+    let mut drive = ShardDrive::create(dir, 0, 1).expect("create");
+    let frame = drive
+        .build_frame(NamespaceId([0xC7; 32]), 0, vec![0x5D; 256])
+        .expect("build");
+    let encoded = frame.encode().expect("encode");
+    let path = drive.journal_path().to_path_buf();
+    let file = OpenOptions::new().write(true).open(&path).expect("open");
+    file.write_at(&encoded, JOURNAL_HEADER_LEN as u64 + gap)
+        .expect("write the frame past the gap");
+    file.sync_data().expect("fence it");
+    (
+        drive.root_uuid(),
+        path.clone(),
+        std::fs::read(path).expect("read crash image"),
+    )
+}
+
+fn assert_replaced_by_a_fresh_empty_journal(
+    dir: &Path,
+    root_uuid: &[u8; 16],
+    original_path: &Path,
+    original_bytes: &[u8],
+    recovered: &levcs_store::drive::DriveRecovery,
+) {
+    assert!(recovered.report.ready);
+    assert!(recovered.adopted_shard_sequences.is_empty());
+    let evidence = recovered
+        .report
+        .preserved_journal
+        .as_ref()
+        .expect("a journal with content in its tail is evidence, and is not kept as the tail");
+    assert_eq!(std::fs::read(evidence).expect("evidence"), original_bytes);
+    let fresh = only_active_journal(&RootLayout::new(dir).shard(0).active());
+    assert_ne!(
+        std::fs::read(&fresh).expect("fresh journal"),
+        original_bytes,
+        "the active journal must be a fresh one: {} still holds the old tail",
+        original_path.display()
+    );
+    let (_, scan) = Journal::open(&fresh, root_uuid, Arc::new(DurabilityCounters::default()))
+        .expect("open fresh");
+    assert!(scan.frames.is_empty());
+}
+
+/// The quarantine record holds at most the first mebibyte of a discarded
+/// tail, and recovery judged a tail clean when no record was written. A lost
+/// frame longer than that, read back as zeros, hid everything after it: the
+/// journal was kept, and the frame beyond the gap stayed where a later
+/// append could make the scan reach it.
+#[test]
+fn content_beyond_the_quarantine_window_still_replaces_a_zero_frame_journal() {
+    let _serial = faults::serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (root_uuid, path, bytes) = empty_journal_with_a_frame_past_a_gap(dir.path(), 2 << 20);
+
+    let recovered = ShardDrive::reopen_through_recovery(dir.path(), 0).expect("recover");
+    assert_replaced_by_a_fresh_empty_journal(dir.path(), &root_uuid, &path, &bytes, &recovered);
+}
+
+/// A quarantine record is never overwritten, so a recovery that finds one
+/// under the name it would write writes nothing. That is the image an
+/// earlier recovery leaves when it fails between recording the tail and
+/// retiring the journal, and "nothing written" was read as "nothing there".
+#[test]
+fn an_existing_quarantine_record_does_not_make_a_damaged_tail_clean() {
+    let _serial = faults::serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (root_uuid, path, bytes) = empty_journal_with_a_frame_past_a_gap(dir.path(), 4096);
+    let journal_id = {
+        let (journal, _) =
+            Journal::open(&path, &root_uuid, Arc::new(DurabilityCounters::default()))
+                .expect("open");
+        journal.journal_id()
+    };
+    let quarantine = RootLayout::new(dir.path()).quarantine_dir();
+    std::fs::create_dir_all(&quarantine).expect("quarantine dir");
+    let record = quarantine.join(format!(
+        "{}-{}.tail",
+        hex::encode(journal_id),
+        JOURNAL_HEADER_LEN
+    ));
+    std::fs::write(&record, b"left by an earlier attempt").expect("earlier record");
+
+    let recovered = ShardDrive::reopen_through_recovery(dir.path(), 0).expect("recover");
+    assert_replaced_by_a_fresh_empty_journal(dir.path(), &root_uuid, &path, &bytes, &recovered);
+    assert_eq!(
+        recovered.report.quarantined.as_deref(),
+        Some(record.as_path()),
+        "the report still says where the evidence is"
+    );
+    assert_eq!(
+        std::fs::read(&record).expect("record"),
+        b"left by an earlier attempt",
+        "and the earlier record stands"
+    );
+}
+
 #[test]
 fn healthy_empty_active_journal_is_already_write_ready_and_is_not_replaced() {
     let _serial = faults::serial();

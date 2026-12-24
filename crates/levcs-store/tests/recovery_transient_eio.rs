@@ -153,6 +153,51 @@ fn a_read_error_in_the_active_journal_refuses_the_open_and_changes_nothing() {
     }
 }
 
+/// The same rule past the frames. A journal with no frame is kept as the
+/// active tail only if the rest of it is zero, so recovery reads the rest, and
+/// a read error there says nothing about what is there: the open is refused,
+/// nothing changes, and a healthy retry opens. With the operator's option the
+/// journal is replaced and preserved.
+#[test]
+fn a_read_error_in_an_empty_journals_tail_refuses_the_open() {
+    let serial = serial();
+    disarm(&serial);
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("root");
+    drop(StoreEngine::open(options(&root, 1)).expect("open a fresh root"));
+    assert!(
+        frame_offsets(&root).is_empty(),
+        "the journal holds no frame"
+    );
+    let original = std::fs::read(active_journal(&root)).expect("the empty journal");
+    let before = tree(&root);
+
+    // Past the first read of the tail, which starts where the frames would.
+    let past_the_first_read = JOURNAL_HEADER_LEN as u64 + (1 << 20);
+    let error = open_with_read_error_at(&serial, past_the_first_read, options(&root, 1))
+        .err()
+        .expect("a read error in the tail refuses the open");
+    let message = error.to_string();
+    assert!(
+        message.contains("shard 0:") && message.contains("changed nothing in this shard"),
+        "{message}"
+    );
+    assert_eq!(tree(&root), before, "the refused open changed the root");
+
+    let mut accepting = options(&root, 1);
+    accepting.accept_unreadable_journal_tail = true;
+    drop(
+        open_with_read_error_at(&serial, past_the_first_read, accepting)
+            .expect("the operator's option opens the shard"),
+    );
+    assert_ne!(
+        std::fs::read(active_journal(&root)).expect("the active journal"),
+        original,
+        "an unreadable tail is not kept as the active journal"
+    );
+    drop(StoreEngine::open(options(&root, 1)).expect("and a healthy open follows"));
+}
+
 /// The guarantee is per shard. With two shards, a read error in the second
 /// one's journal refuses the open after the first has completed its ordinary
 /// recovery, which the open may keep. The second shard's files are left exactly

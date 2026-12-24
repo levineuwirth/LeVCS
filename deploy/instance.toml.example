@@ -22,13 +22,13 @@ root = "/var/lib/levcs"
 # instance speaks plain HTTP.
 bind = "127.0.0.1:7117"
 
-# §4.3 storage mode. "full" stores every reachable object: the mode for
+# Storage mode. "full" stores every reachable object: the mode for
 # an instance that is a repository's source of truth. "release" takes
 # only release ref updates. Their packs can include the released commit
 # and its ancestors. "metadata" refuses pushes. Mirrors are disabled.
 storage_mode = "full"
 
-# §6.6.4 merge handler policy. Pushes whose merge-records reference a
+# Merge handler policy. Pushes whose merge-records reference a
 # handler not in this list are rejected. The instance always allows
 # the built-in handler set when "builtin" appears here. Add specific
 # tree-sitter or plugin handler names to admit them.
@@ -66,7 +66,7 @@ max_ref_updates = 1024          # refs one push may update
 body_timeout_secs = 120         # to receive a request body
 max_nonces = 100000             # signed requests remembered against replay
 
-# Mirrors ([[mirrors]], §5.6) are refused: the instance will not start
+# Mirrors ([[mirrors]]) are refused: the instance will not start
 # with one configured. A mirror installs its source's history without
 # checking it against the genesis its repo_id pins, and it stays refused
 # until it does (doc/authority-semantics.md, Rule R).

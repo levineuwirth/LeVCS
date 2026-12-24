@@ -1375,13 +1375,7 @@ pub fn commit(args: CommitArgs) -> Result<()> {
     // commit a second merge; a stale index only makes `status` overstate.
     let mut problems = Vec::new();
     if merge_head_id.is_some() {
-        for name in MERGE_STATE {
-            match fs::remove_file(repo.levcs_dir.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => problems.push(format!("removing .levcs/{name}: {e}")),
-            }
-        }
+        problems.extend(remove_merge_state(&repo));
     }
     if let Err(e) = repo.write_index(&idx) {
         problems.push(format!("writing the index: {e}"));
@@ -2095,6 +2089,9 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         .branch
         .clone()
         .ok_or_else(|| anyhow!("missing branch to merge"))?;
+    // Checked before any work: an up-to-date merge and a fast-forward return
+    // without reaching the report, and a bad value is bad for them too.
+    let json_mode = is_json(&args.format)?;
     let (repo, _lock) = open_repo_locked()?;
     clear_stale_merge_state(&repo)?;
     if repo.levcs_dir.join("MERGE_HEAD").exists() {
@@ -2122,8 +2119,16 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         return Ok(());
     }
 
-    let base_id = find_common_ancestor(&repo, head, theirs_id)?
+    let base_id = merge_base(&repo, head, theirs_id)?
         .ok_or_else(|| anyhow!("no common ancestor between {head} and {theirs_id}"))?;
+
+    // Theirs is behind HEAD: everything it holds is already here. Going on
+    // would write merge state and make the next commit a merge commit whose
+    // second parent HEAD already contains.
+    if base_id == theirs_id {
+        eprintln!("already up to date.");
+        return Ok(());
+    }
 
     // Fast-forward: HEAD is an ancestor of theirs, no merge commit needed.
     if base_id == head {
@@ -2180,6 +2185,19 @@ fn merge_run(args: MergeArgs) -> Result<()> {
     let base_files = collect_tree_files(&repo, base_commit.tree, "")?;
     let ours_files = collect_tree_files(&repo, head_commit.tree, "")?;
     let theirs_files = collect_tree_files(&repo, theirs_commit.tree, "")?;
+    // The executable bit travels beside the bytes and is merged apart from
+    // them. Comparing bytes alone dropped a mode-only change, wrote a file
+    // theirs added without its bit, and indexed every file as not executable.
+    let executable_in = |tree: ObjectId| -> Result<HashMap<String, bool>> {
+        Ok(repo
+            .tree_files(tree, "")?
+            .into_iter()
+            .map(|f| (f.path, f.executable))
+            .collect())
+    };
+    let base_exec = executable_in(base_commit.tree)?;
+    let ours_exec = executable_in(head_commit.tree)?;
+    let theirs_exec = executable_in(theirs_commit.tree)?;
 
     // Layered config per §6.6.3 — `.levcs/merge.local.toml` over
     // `.levcs/merge.toml`. Promotions in the local override are
@@ -2201,7 +2219,6 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         .cloned()
         .collect();
 
-    let json_mode = is_json(&args.format)?;
     let mut auto_resolved = 0usize;
     let mut conflict_count = 0usize;
     let mut merged_files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -2439,8 +2456,24 @@ fn merge_run(args: MergeArgs) -> Result<()> {
             .map(|(p, _)| p.as_str())
             .chain(deletes.iter().map(|p| p.as_str())),
     )?;
+    let executable: HashMap<&String, bool> = merged_files
+        .keys()
+        .map(|path| {
+            let bit = merged_executable(
+                base_exec.get(path).copied(),
+                ours_exec.get(path).copied(),
+                theirs_exec.get(path).copied(),
+            );
+            (path, bit)
+        })
+        .collect();
     for (path, bytes) in writes {
-        wt.write_file(path, bytes, levcs_core::worktree::Perms::Keep)?;
+        let perms = if executable[path] {
+            levcs_core::worktree::Perms::Executable
+        } else {
+            levcs_core::worktree::Perms::Regular
+        };
+        wt.write_file(path, bytes, perms)?;
     }
     for path in deletes {
         wt.remove_file(path)?;
@@ -2463,7 +2496,7 @@ fn merge_run(args: MergeArgs) -> Result<()> {
         idx.upsert(IndexEntry {
             path: path.clone(),
             blob_hash: id,
-            mode: 0,
+            mode: if executable[path] { 0o111 } else { 0 },
             flags,
             mtime_micros: 0,
             size: bytes.len() as u64,
@@ -2767,6 +2800,21 @@ impl std::error::Error for PublishedIncomplete {}
 
 const MERGE_STATE: [&str; 3] = ["MERGE_HEAD", "MERGE_BASE", "merge-record"];
 
+/// Remove the merge-state files, and say which could not be removed. One
+/// that is already absent is not a problem. MERGE_HEAD goes first: it is
+/// the one that turns the next commit into a merge commit.
+fn remove_merge_state(repo: &Repository) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in MERGE_STATE {
+        match fs::remove_file(repo.levcs_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => problems.push(format!("removing .levcs/{name}: {e}")),
+        }
+    }
+    problems
+}
+
 /// The commit MERGE_HEAD names, if HEAD already has it as a parent: the merge
 /// was committed, and the files left in `.levcs/` are stale.
 fn stale_merge_head(repo: &Repository) -> Result<Option<ObjectId>> {
@@ -2787,12 +2835,9 @@ fn stale_merge_head(repo: &Repository) -> Result<Option<ObjectId>> {
 /// cannot turn the next commit into a second merge. Call under the lock.
 fn clear_stale_merge_state(repo: &Repository) -> Result<()> {
     if let Some(theirs) = stale_merge_head(repo)? {
-        for name in MERGE_STATE {
-            match fs::remove_file(repo.levcs_dir.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("removing .levcs/{name}")),
-            }
+        let problems = remove_merge_state(repo);
+        if !problems.is_empty() {
+            bail!("{}", problems.join("; "));
         }
         eprintln!(
             "levcs: the merge with {theirs} is already committed in HEAD; \
@@ -2906,13 +2951,66 @@ fn merge_abort() -> Result<()> {
         .resolve_head()?
         .ok_or_else(|| anyhow!("no HEAD"))?;
     let head_commit = Commit::from_signed(&repo.read_signed(head_id)?)?;
+    // What the merge brought in, read before anything is undone. Abort is
+    // the way out of a merge, so a marker that cannot be read does not stop
+    // it: the files HEAD tracks are restored and the rest is left alone.
+    let theirs_files = fs::read_to_string(&merge_head_path)
+        .ok()
+        .and_then(|s| ObjectId::from_hex(s.trim()).ok())
+        .and_then(|id| repo.read_signed(id).ok())
+        .and_then(|signed| Commit::from_signed(&signed).ok())
+        .and_then(|theirs| repo.tree_files(theirs.tree, "").ok());
+
     repo.checkout_tree(head_commit.tree, &repo.workdir)?;
+
+    // `checkout_tree` writes HEAD's files and removes none, so a file the
+    // merge wrote where HEAD has nothing would outlive the abort as an
+    // untracked file. It is removed if it still holds what theirs has there;
+    // anything else at that path was edited since, or was never the merge's.
+    match theirs_files {
+        Some(theirs_files) => {
+            let head_paths: HashSet<String> = repo
+                .tree_files(head_commit.tree, "")?
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
+            let wt = levcs_core::worktree::open(&repo.workdir)?;
+            for file in theirs_files {
+                if head_paths.contains(&file.path) {
+                    continue;
+                }
+                let as_written = match wt.read(&file.path)? {
+                    Found::Missing => continue,
+                    Found::File { bytes, .. } => Blob::new(bytes).object_id() == file.blob,
+                    _ => false,
+                };
+                if as_written {
+                    wt.remove_file(&file.path)?;
+                } else {
+                    eprintln!(
+                        "left {}: it is not as the merge wrote it, and HEAD has no file there",
+                        file.path
+                    );
+                }
+            }
+        }
+        None => eprintln!(
+            "levcs: .levcs/MERGE_HEAD does not name a readable commit; files the merge \
+             added, if any, are left in the working tree"
+        ),
+    }
+
     let mut idx = Index::new();
     rebuild_index_from_tree(&repo, head_commit.tree, "", &mut idx)?;
     repo.write_index(&idx)?;
-    let _ = fs::remove_file(&merge_head_path);
-    let _ = fs::remove_file(repo.levcs_dir.join("MERGE_BASE"));
-    let _ = fs::remove_file(repo.levcs_dir.join("merge-record"));
+    let problems = remove_merge_state(&repo);
+    if !problems.is_empty() {
+        bail!(
+            "the working tree and index are restored to {head_id}, but merge state is \
+             left behind ({}); remove what is left by hand",
+            problems.join("; ")
+        );
+    }
     eprintln!("merge aborted; restored to {head_id}");
     Ok(())
 }
@@ -2970,7 +3068,7 @@ fn merge_explain() -> Result<()> {
         }
         let ours_commit = Commit::from_signed(&repo.read_signed(head_commit.parents[0])?)?;
         let theirs_commit = Commit::from_signed(&repo.read_signed(head_commit.parents[1])?)?;
-        let base_id = find_common_ancestor(&repo, head_commit.parents[0], head_commit.parents[1])?;
+        let base_id = merge_base(&repo, head_commit.parents[0], head_commit.parents[1])?;
         let base_tree = match base_id {
             Some(id) => Some(Commit::from_signed(&repo.read_signed(id)?)?.tree),
             None => None,
@@ -3187,35 +3285,77 @@ fn merge_review() -> Result<()> {
     Ok(())
 }
 
-fn find_common_ancestor(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
-    let mut a_anc: HashSet<ObjectId> = HashSet::new();
-    let mut stack = vec![a];
-    while let Some(id) = stack.pop() {
-        if !a_anc.insert(id) {
-            continue;
-        }
-        if let Ok(s) = repo.read_signed(id) {
-            if let Ok(c) = Commit::from_signed(&s) {
-                stack.extend(c.parents);
+/// The executable bit of a merged file, from the bit on each side that has
+/// the file. Where both have it and differ, the side that changed it since
+/// the base wins; with no base to say (both added the file), ours does.
+fn merged_executable(base: Option<bool>, ours: Option<bool>, theirs: Option<bool>) -> bool {
+    match (ours, theirs) {
+        (Some(ours), Some(theirs)) if ours == theirs => ours,
+        (Some(ours), Some(theirs)) => {
+            if base == Some(ours) {
+                theirs
+            } else {
+                ours
             }
         }
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => false,
     }
-    let mut stack = vec![b];
-    let mut visited: HashSet<ObjectId> = HashSet::new();
+}
+
+/// The merge bases of `a` and `b`: every common ancestor that no other
+/// common ancestor descends from, with the one a merge uses first.
+///
+/// One is the usual answer. Two or more is a criss-cross, each side having
+/// merged an earlier tip of the other; the order is then fixed by the
+/// commits themselves (newest first, then by id), so the same two commits
+/// always give the same first base. Empty means unrelated histories.
+///
+/// A commit that cannot be read is an error. Skipping it would shorten the
+/// ancestry in silence and hand back an older base, which a three-way merge
+/// cannot tell from the right one.
+fn merge_bases(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Vec<ObjectId>> {
+    let of_a = commit_and_ancestors(repo, a)?;
+    let of_b = commit_and_ancestors(repo, b)?;
+    let mut nearest: HashSet<ObjectId> = of_a.intersection(&of_b).copied().collect();
+
+    // Whatever a common ancestor reaches through its parents is behind it,
+    // so it is not nearest. A common ancestor's ancestors are all common,
+    // so this walk stays inside the set it prunes.
+    let mut stack = Vec::new();
+    for id in &nearest {
+        stack.extend(Commit::from_signed(&repo.read_signed(*id)?)?.parents);
+    }
+    let mut behind: HashSet<ObjectId> = HashSet::new();
     while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
+        if !behind.insert(id) {
             continue;
         }
-        if a_anc.contains(&id) {
-            return Ok(Some(id));
-        }
-        if let Ok(s) = repo.read_signed(id) {
-            if let Ok(c) = Commit::from_signed(&s) {
-                stack.extend(c.parents);
-            }
-        }
+        stack.extend(Commit::from_signed(&repo.read_signed(id)?)?.parents);
     }
-    Ok(None)
+    nearest.retain(|id| !behind.contains(id));
+
+    let mut ordered = Vec::with_capacity(nearest.len());
+    for id in nearest {
+        let commit = Commit::from_signed(&repo.read_signed(id)?)?;
+        ordered.push((std::cmp::Reverse(commit.timestamp_micros), id));
+    }
+    ordered.sort();
+    Ok(ordered.into_iter().map(|(_, id)| id).collect())
+}
+
+/// The base a merge of `a` and `b` uses: the first of [`merge_bases`], with
+/// a line on stderr when there was a choice to make.
+fn merge_base(repo: &Repository, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+    let bases = merge_bases(repo, a, b)?;
+    if bases.len() > 1 {
+        eprintln!(
+            "note: {} nearest common ancestors (the histories cross); using {} as the base",
+            bases.len(),
+            bases[0]
+        );
+    }
+    Ok(bases.first().copied())
 }
 
 pub fn release(args: ReleaseArgs) -> Result<()> {

@@ -304,6 +304,12 @@ pub struct DurabilityCounters {
     pub write_vectored: std::sync::atomic::AtomicU64,
     pub short_writes: std::sync::atomic::AtomicU64,
     pub bytes_written: std::sync::atomic::AtomicU64,
+    /// Groups appended and fenced: one per successful
+    /// `Journal::append_group_and_fence`. Not `fdatasync`, which also counts
+    /// the fences seals, checkpoints and rotations make through the same
+    /// handle. "One fence per group" is a statement about this number, and
+    /// commits per group is commits divided by it.
+    pub groups_fenced: std::sync::atomic::AtomicU64,
 }
 
 impl DurabilityCounters {
@@ -315,6 +321,7 @@ impl DurabilityCounters {
             write_vectored: self.write_vectored.load(Relaxed),
             short_writes: self.short_writes.load(Relaxed),
             bytes_written: self.bytes_written.load(Relaxed),
+            groups_fenced: self.groups_fenced.load(Relaxed),
         }
     }
 }
@@ -326,6 +333,7 @@ pub struct DurabilityCounterSnapshot {
     pub write_vectored: u64,
     pub short_writes: u64,
     pub bytes_written: u64,
+    pub groups_fenced: u64,
 }
 
 #[cfg(test)]

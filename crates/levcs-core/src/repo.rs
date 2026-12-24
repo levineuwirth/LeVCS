@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Repository: top-level structure that bundles object store, refs, index,
-//! and working-tree access. The on-disk layout per §2.6 is:
+//! and working-tree access. The on-disk layout (`doc/format.md`, "Repository
+//! on disk") is:
 //!
 //! ```text
 //! .levcs/

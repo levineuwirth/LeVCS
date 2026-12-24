@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Force-push enforcement (§5.4(e), §7.3.2).
+//! Force-push enforcement.
 //!
-//! Spec rules:
+//! The rules (`doc/authority-semantics.md`, P.4):
 //!   * A non-fast-forward push (new_hash is not a descendant of the
 //!     ref's current value) must be rejected with a clear error.
 //!   * `--force` permits the override, but only when the pusher holds

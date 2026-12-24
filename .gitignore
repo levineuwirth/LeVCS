@@ -1,4 +1,6 @@
-# Spec drafts — kept private until published.
+# Private review notes, kept out of the repository. Not a specification:
+# the formats are in doc/format.md and the authority rules in
+# doc/authority-semantics.md.
 /spec/
 
 # Build output and bench artifacts.

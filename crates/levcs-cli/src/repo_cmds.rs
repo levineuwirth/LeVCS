@@ -1238,7 +1238,7 @@ pub fn commit(args: CommitArgs) -> Result<()> {
     // the work was committed, and `status` would report a clean tree.
 
     // Build the staged tree. For a merge commit, splice the merge-record
-    // blob into `.levcs/merge-record` (§6.5).
+    // blob into `.levcs/merge-record`.
     //
     // Under a scope the tree is HEAD's plus the named paths, not the index:
     // the index also holds changes the commit was not asked to take (a file
@@ -2199,7 +2199,7 @@ fn merge_run(args: MergeArgs) -> Result<()> {
     let ours_exec = executable_in(head_commit.tree)?;
     let theirs_exec = executable_in(theirs_commit.tree)?;
 
-    // Layered config per §6.6.3 — `.levcs/merge.local.toml` over
+    // Layered config: `.levcs/merge.local.toml` over
     // `.levcs/merge.toml`. Promotions in the local override are
     // rejected before we touch the working tree.
     let engine = load_merge_engine(&repo)?;
@@ -2389,7 +2389,7 @@ fn merge_run(args: MergeArgs) -> Result<()> {
     }
 
     // Repo-side policy ceiling: every handler reference in the record must
-    // be permitted by `.levcs/merge.toml` (§6.6). This used to run *after*
+    // be permitted by `.levcs/merge.toml`. This used to run *after*
     // we applied the merge to the working tree, which left the user's
     // files clobbered when the policy check then bailed. Validate up
     // front, before any disk write, so a rejected merge leaves the
@@ -2584,7 +2584,7 @@ fn read_repo_merge_config(repo: &Repository) -> Result<MergeConfig> {
 /// The merge engine for this repository. Without rules, every file merges
 /// textually. `.levcs/merge.toml` may opt paths into structural handlers.
 /// `.levcs/merge.local.toml` (per user, never pushed) may only keep those
-/// choices or choose textual (§6.6.3). Every rule must name an available
+/// choices or choose textual. Every rule must name an available
 /// handler.
 fn load_merge_engine(repo: &Repository) -> Result<CascadeEngine> {
     let base = read_repo_merge_config(repo)?;
@@ -3019,7 +3019,7 @@ fn merge_explain() -> Result<()> {
     let repo = open_repo()?;
     let in_progress_path = repo.levcs_dir.join("merge-record");
 
-    // Two cases (per §6.7): a merge is in progress, or we're inspecting
+    // Two cases: a merge is in progress, or we're inspecting
     // the most recent commit's recorded merge. The TUI source-of-truth
     // is the merge-record TOML; if it isn't there, we fall back to
     // dumping any text we can find (legacy script callers may rely on
@@ -3413,7 +3413,7 @@ pub fn release(args: ReleaseArgs) -> Result<()> {
     )?
     .apply(&repo)?;
 
-    // §4.4: warm the release cache and run LRU eviction so the
+    // Warm the release cache and run LRU eviction so the
     // cache stays under its configured cap. The cap is 1 GiB by
     // default; future revisions can wire this through `.levcs/config`.
     levcs_core::release_cache::cache_release(&repo, id)?;
@@ -3714,11 +3714,11 @@ pub fn gc(args: GcArgs) -> Result<()> {
         );
     }
     let reachable = report.reachable;
-    // §4.2.2: don't delete an object that's younger than the grace
+    // Don't delete an object that's younger than the grace
     // period. An in-progress `commit` or `push` may have written the
     // blob/tree to the object store but not yet linked it into a ref;
     // GCing it underneath would corrupt the operation. The grace
-    // window is configurable; spec default is 14 days.
+    // window is configurable; the default is 14 days.
     let grace = std::time::Duration::from_secs(args.grace_days * 24 * 60 * 60);
     let now = std::time::SystemTime::now();
     let mut deleted = 0usize;

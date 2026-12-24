@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Robustness/fuzz tests for protocol deserializers (§8.2).
+//! Robustness/fuzz tests for protocol deserializers.
 //!
 //! Targets every parser an instance or peer could feed us bytes for:
 //!   * `Pack::decode` — reachable via federation push and P2P deploy.

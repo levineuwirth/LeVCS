@@ -610,7 +610,7 @@ pub fn fork(args: ForkArgs) -> Result<()> {
     let source_auth_body = AuthorityBody::parse(&source_auth_signed.body)?;
 
     // 6. Client-side authorization check (the receiving instance also enforces
-    //    this via verify_fork during push). Per §3.5.2.
+    //    this via verify_fork during push).
     if !source_auth_body.public_read() && source_auth_body.find_member(&pk).is_none() {
         bail!(
             "source repository is not public-read and your key {} has no access; \
@@ -726,10 +726,9 @@ pub fn inspect(args: InspectArgs) -> Result<()> {
     };
     let client = levcs_client::Client::new(url);
 
-    // Header: repo_info + authority hash + branch heads. This is the
-    // §7.3.5 "fetches the current authority, branch heads" data; we
-    // print it as a small structured summary so users get a quick
-    // snapshot before deciding to fork or clone.
+    // Header: repo_info + authority hash + branch heads. We print it
+    // as a small structured summary so users get a quick snapshot
+    // before deciding to fork or clone.
     let info = client.repo_info(&args.repo_id)?;
     println!("repo_id           : {}", args.repo_id);
     if !info.current_authority.is_empty() {
@@ -752,8 +751,7 @@ pub fn inspect(args: InspectArgs) -> Result<()> {
     }
     println!();
 
-    // Tree at <path> (default root). §7.3.5 says "tree at <path>
-    // (default: root)" — that's the contents listing the user can
+    // Tree at <path> (default root): the contents listing the user can
     // browse without pulling. We resolve `main` (then any branch) to
     // a commit, walk to the requested path, and print one line per
     // entry. Blobs are listed but not fetched — the point of inspect
@@ -852,9 +850,9 @@ pub fn deploy(args: DeployArgs) -> Result<()> {
         recipient_pub.to_levcs()
     );
 
-    // One dialer, then exit. The spec characterizes this as a one-shot
-    // transfer, not a long-lived service — repeated transfers should run
-    // the command again so the user is in the loop on each session.
+    // One dialer, then exit. This is a one-shot transfer, not a
+    // long-lived service — repeated transfers should run the command
+    // again so the user is in the loop on each session.
     let (stream, peer_addr) = listener.accept()?;
     eprintln!("dialer connected from {peer_addr}");
 
@@ -945,7 +943,7 @@ fn build_deploy_archive(
 }
 
 /// Initialize the destination from genesis, then push every local branch and
-/// release in one transaction (§5.7). Each ref is expected to be absent and
+/// release in one transaction. Each ref is expected to be absent and
 /// the destination must admit all newly exposed history under Rule P.
 /// An existing repository is allowed at init. An existing target ref makes
 /// the subsequent push stale, including after a previously successful push.

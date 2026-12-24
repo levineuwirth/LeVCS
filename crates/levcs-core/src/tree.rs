@@ -3,7 +3,7 @@
 
 //! Tree object: an ordered set of (name, type, hash, mode) entries.
 //!
-//! Per §2.3.2, each entry is:
+//! Each entry (`doc/format.md`, "Tree") is:
 //!   2 bytes: name length (LE u16, max 255)
 //!   N bytes: name (UTF-8, no null terminator)
 //!   1 byte:  entry type (1=Blob, 2=Tree)

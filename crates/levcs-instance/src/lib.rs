@@ -6,7 +6,7 @@
 //! Hosts repositories under a configured root directory. Each repository
 //! lives at `<root>/<repo_id_hex>/` with the standard `.levcs/` layout.
 //!
-//! Implements the §5.2 endpoint surface:
+//! Implements this endpoint surface:
 //!
 //! ```text
 //! GET  /levcs/v1/repos/{repo_id}/info
@@ -54,7 +54,7 @@ pub struct InstanceConfig {
     pub federation_peers: Vec<String>,
     #[serde(default)]
     pub allowed_handlers: Vec<String>,
-    /// Per-repository mirror declarations (§5.6). A repo whose `repo_id`
+    /// Per-repository mirror declarations. A repo whose `repo_id`
     /// matches one of these entries is treated as a mirror of `source` —
     /// served read-only to clients (unless `writeback` is true) and kept
     /// fresh by `sync_mirror`.
@@ -184,7 +184,7 @@ impl std::fmt::Display for RepoId {
     }
 }
 
-/// Per-repository mirror configuration (§5.6).
+/// Per-repository mirror configuration.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MirrorConfig {
     pub repo_id: String,
@@ -192,7 +192,7 @@ pub struct MirrorConfig {
     pub source: String,
     /// Replication mode: "full" mirrors every reachable object;
     /// "release" mirrors only release objects, their trees and blobs,
-    /// and the authority chain (skipping inter-release commits) per §4.3.
+    /// and the authority chain (skipping inter-release commits).
     #[serde(default = "default_mirror_mode")]
     pub mode: String,
     /// Polling cadence as a duration string (e.g. "5m", "30s"). Used by
@@ -202,7 +202,7 @@ pub struct MirrorConfig {
     pub poll_interval: String,
     /// When true, this mirror accepts client pushes and forwards them to
     /// `source`. When false (the default), client pushes are rejected.
-    /// §5.6 leaves the proxy mechanism implementation-defined; the wire
+    /// How a push would be forwarded is defined nowhere; the wire
     /// behavior — read-only by default — is the part we must enforce.
     #[serde(default)]
     pub writeback: bool,
@@ -280,11 +280,11 @@ impl InstanceConfig {
         }
     }
 
-    /// Resolve the storage mode (§4.3). Empty / unset / "full" all
-    /// mean full replication; the spec only enumerates three valid
-    /// values, so anything else is treated as full and warned about
-    /// at instance startup. Used by the push handler to gate which
-    /// reference namespaces accept updates.
+    /// Resolve the storage mode. Empty / unset / "full" all mean full
+    /// replication; there are only three valid values, so anything
+    /// else is treated as full and warned about at instance startup.
+    /// Used by the push handler to gate which reference namespaces
+    /// accept updates.
     pub fn storage_mode(&self) -> StorageMode {
         match self.storage_mode.as_str() {
             "release" => StorageMode::Release,
@@ -294,7 +294,7 @@ impl InstanceConfig {
     }
 }
 
-/// One of the three modes from §4.3.
+/// One of the three storage modes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StorageMode {
     /// Full replication — accepts every push.
@@ -372,7 +372,7 @@ impl AppState {
     }
 }
 
-/// Replay-protection cache for §5.3 request nonces.
+/// Replay-protection cache for request nonces (`levcs_protocol::auth`).
 ///
 /// `verify_request` already rejects timestamps outside ±`DEFAULT_CLOCK_SKEW`,
 /// so a nonce only needs to be remembered while its parent timestamp is
@@ -1323,7 +1323,7 @@ async fn handle_push(
         move || may_push(&s, &repo, &key)
     })
     .await?;
-    // §5.6: a mirror's refs are records of its source's state (Rule R.4).
+    // A mirror's refs are records of its source's state (Rule R.4).
     // Publishing over them is not replication, and `writeback`, which was
     // to forward a push to the source, is not implemented: a push used to
     // be applied here, over the records. Refuse, and point at the source.
@@ -1336,7 +1336,7 @@ async fn handle_push(
             ),
         ));
     }
-    // §4.3 storage-mode enforcement. We need the parsed manifest to
+    // Storage-mode enforcement. We need the parsed manifest to
     // gate by ref namespace, so the actual rejection happens after
     // the manifest is decoded below. Metadata-mode is the only
     // wholesale reject we can make right now; the others require
@@ -1405,7 +1405,7 @@ fn decode_push(s: &AppState, key: &PublicKey, body: &[u8]) -> Result<Pushed, Api
             manifest.updates.len()
         )));
     }
-    // §4.3: release mode restricts ref updates. Objects in an admitted
+    // Release mode restricts ref updates. Objects in an admitted
     // release pack can include the released commit and its ancestors.
     if s.config.storage_mode() == StorageMode::Release {
         for u in &manifest.updates {
@@ -1448,7 +1448,7 @@ fn apply_push(
     };
     let incoming = Overlay::new(&within, pack)?;
 
-    // Instance merge policy (§6.6.4): the outer ceiling on the merge
+    // Instance merge policy: the outer ceiling on the merge
     // handlers a pushed commit may record. The repository's own policy is
     // the inner constraint and is verified independently.
     if !s.config.allowed_handlers.is_empty() {

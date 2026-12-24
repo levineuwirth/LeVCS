@@ -34,7 +34,7 @@ pub struct MergeRule {
     pub handler: String,
 }
 
-/// A `[[plugin]]` entry in `.levcs/merge.toml` (§6.6.2).
+/// A `[[plugin]]` entry in `.levcs/merge.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergePluginEntry {
     pub name: String,
@@ -47,15 +47,15 @@ pub struct MergePluginEntry {
     pub hash: String,
 }
 
-/// `policy.allowed_handlers` from §6.6.2 — the repository's view of which
-/// handler names may legally appear in merge metadata.
+/// `policy.allowed_handlers` in `.levcs/merge.toml` — the repository's view
+/// of which handler names may legally appear in merge metadata.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergePolicy {
     #[serde(default)]
     pub allowed_handlers: Vec<String>,
 }
 
-/// Check `merge.local.toml` rules against the repository's (§6.6.3).
+/// Check `merge.local.toml` rules against the repository's.
 ///
 /// A local rule may keep the repository's handler for its pattern or choose
 /// `textual`, and nothing else. The old rule ranked handlers and refused
@@ -288,7 +288,7 @@ impl CascadeEngine {
 }
 
 /// Names of every handler that ships with the engine. Used by instance and
-/// repository policy checks (§6.6.4) to expand the "builtin" alias and to
+/// repository policy checks to expand the "builtin" alias and to
 /// reject merge-record entries that reference unknown handlers.
 pub const BUILTIN_HANDLERS: &[&str] = &[
     "json",

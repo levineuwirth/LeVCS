@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Property tests for the textual three-way merge handler (§6.1, §8.2).
+//! Property tests for the textual three-way merge handler.
 //!
 //! The merge engine has the largest blast radius of any module — every
 //! conflict resolution flows through it — and these properties pin down
@@ -60,8 +60,8 @@ proptest! {
 
     /// Same-edit-on-both-sides auto-resolves: if ours == theirs (regardless
     /// of base), the merge equals that common edit with no conflicts. This
-    /// is a frequent real-world case (two devs cherry-pick the same fix)
-    /// and the false-conflict the spec calls out repeatedly.
+    /// is a frequent real-world case (two devs cherry-pick the same fix),
+    /// and reporting it as a conflict would be a false one.
     #[test]
     fn same_edit_auto_resolves(
         base in document_strategy(),

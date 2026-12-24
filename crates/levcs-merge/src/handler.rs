@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Handler trait per §6.2.
+//! Handler trait.
 
 use std::fmt;
 use std::ops::Range;

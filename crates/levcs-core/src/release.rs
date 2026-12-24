@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Release object body, per the v1.1 trust-root revision §2.3.
+//! Release object body (`doc/format.md`, "Release").
 //!
 //! Field             Type         Description
 //! tree              32 bytes

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Peer-to-peer transfer (§7.3.6): `deploy` sends, `dial` receives.
+//! Peer-to-peer transfer: `deploy` sends, `dial` receives.
 //!
 //! `dial` is refused until it checks what it receives against the genesis
 //! the repository's id pins (`doc/authority-semantics.md`, Rule R). It used

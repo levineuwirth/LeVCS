@@ -1,7 +1,29 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Verification algorithm from the v1.1 trust-root revision §3.6.
+//! Per-object verification: signatures, the genesis, authority chains, and
+//! one commit or release against the authority it cites.
+//!
+//! The rules are `doc/authority-semantics.md`. Their implementation is
+//! `history.rs` (Rule H) and `admission.rs` (Rule P), which are built from
+//! the checks here, and `authority-spec/` is their executable specification.
+//! It is compared with `verify_history` and `admit`, not with this file
+//! directly. What defines each part:
+//!
+//! - **The genesis and successors** (`verify_genesis`, `verify_successor`,
+//!   `verify_authority_step`): the Terms of that document, and H.5 for the
+//!   signer of a successor. Two things asked here are in neither the text
+//!   nor the model: a genesis is self-signed by an `Owner`, and a successor
+//!   keeps its predecessor's `repo_id` (`authority-spec/DIVERGENCES.md`,
+//!   "Gaps").
+//! - **`verify_commit` and `verify_release`** check one object and are not
+//!   Rule H. They pin no genesis, read a parent only behind a fork commit,
+//!   and prove a chain by its steps alone (`ChainVerifier::as_history` says
+//!   what that leaves out). The rest of Rule H, and the release rule (D5),
+//!   are `history.rs`'s to check.
+//! - **Fork commits** (`verify_fork`, and the fork arm of `verify_commit`):
+//!   the document leaves them to their implemented rule and the model does
+//!   not have them. This file is their definition.
 //!
 //! Provides:
 //!   - `verify_signed_object`: per-object signature check.
@@ -439,9 +461,13 @@ pub fn verify_successor(
     Ok(())
 }
 
-/// Verify a fork-genesis authority pair (per §3.5). `a_source_body` is the
-/// source repository's authority at the parent commit; `a_new` is the fork's
-/// new genesis.
+/// Verify a fork-genesis authority pair. `a_source_body` is the source
+/// repository's authority at the parent commit; `a_new` is the fork's new
+/// genesis.
+///
+/// No document states this rule. `doc/authority-semantics.md` leaves fork
+/// commits to their implemented rule and `authority-spec/` does not model
+/// them, so this function is the definition.
 pub fn verify_fork(
     fork_author: PublicKey,
     a_source_body: &AuthorityBody,
@@ -466,11 +492,15 @@ pub fn verify_fork(
     Ok(())
 }
 
-/// Determine the role required for a commit given the active authority. In
-/// v1.1 this is:
+/// Determine the role required for a commit given the active authority:
 ///   - Owner if the commit modifies authority (flag bit 0 or fork bit).
 ///   - Maintainer if the target ref matches a `protected_branches` glob.
 ///   - Contributor otherwise.
+///
+/// With no `target_ref`, and for a commit that is not a fork, this is H.1 of
+/// `doc/authority-semantics.md`. The Maintainer arm is not a rule of that
+/// document: H.1 has no protected-ref requirement, and P.4 asks `Maintainer`
+/// of the transaction's signer, which `admission.rs` checks.
 pub fn role_for_commit(
     flags: levcs_core::CommitFlags,
     authority: &AuthorityBody,
@@ -492,9 +522,16 @@ pub fn role_for_commit(
     Role::Contributor
 }
 
-/// Full commit verification per §3.6 algorithm. `target_ref` is the ref the
-/// commit is being applied to (used for protected-branch role checks); pass
-/// `None` if not applicable (e.g., during walking).
+/// Verify one commit against the authority it cites: its bytes and
+/// signature, its author's membership and role (`role_for_commit`), that
+/// authority's chain, and the successor or fork genesis it installs. This is
+/// not all of Rule H (`doc/authority-semantics.md`): no genesis is pinned,
+/// and a parent is read only behind a fork commit. `history.rs` checks the
+/// rest.
+///
+/// `target_ref` is the ref the commit is being applied to (used for
+/// protected-branch role checks); pass `None` if not applicable (e.g.,
+/// during walking).
 ///
 /// Each call walks the authority chain from scratch. To share that work
 /// across many commits — e.g., during a mirror sync that verifies a
@@ -587,7 +624,7 @@ fn verify_commit_inner<S: ObjectSource>(
             .map_err(|e| VerifyError::Authority(e.to_string()))?;
         verify_signed_object(&new_signed)?;
         if commit.flags.is_fork() {
-            // Per §3.5.3, fork-commit signature is verified against the new
+            // A fork commit's signature is verified against the new
             // genesis authority (already done above via auth_body, which for
             // fork commits is the new authority since C.body.authority points
             // to the new genesis). For *read authorization* against the
@@ -624,7 +661,7 @@ fn verify_commit_inner<S: ObjectSource>(
 /// authority chain it cites back to genesis, and confirm every signing
 /// key is a member of that authority.
 ///
-/// Releases (§4.1) don't have an "author key" trailer the way commits do;
+/// Releases don't have an "author key" trailer the way commits do;
 /// the signers are simply the authority members who minted it. So the
 /// membership check loops over `signed.signatures` and pins each one
 /// against the authority body. A release with no listed members signing

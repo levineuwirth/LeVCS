@@ -226,7 +226,7 @@ impl ReviewState {
 
     /// Return a non-interactive textual summary of the resolutions —
     /// suitable for printing after a session ends, or driving the
-    /// JSON reporter described in §6.7.
+    /// JSON reporter (`levcs merge --format json`).
     pub fn summary(&self) -> Vec<(String, Resolution)> {
         self.files
             .iter()

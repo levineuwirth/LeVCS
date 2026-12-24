@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [Unit]
-Description=LeVCS federation instance (§5.2)
+Description=LeVCS federation instance
 Documentation=https://github.com/levineuwirth/LeVCS/blob/main/deploy/README.md
 After=network-online.target
 Wants=network-online.target

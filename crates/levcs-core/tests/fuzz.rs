@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Robustness/fuzz tests for object deserializers (§8.2).
+//! Robustness/fuzz tests for object deserializers.
 //!
-//! The spec requires: "All deserializers MUST be safe against malformed
-//! input and MUST NOT panic." These tests drive thousands of random and
+//! The requirement: every deserializer is safe against malformed input and
+//! does not panic. These tests drive thousands of random and
 //! adversarially-mutated byte slices through every public parser and
 //! assert that the parser either returns a typed error or a valid value
 //! — never a panic, never an infinite loop, never an out-of-bounds slice.

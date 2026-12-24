@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inter-instance mirroring (§5.6).
+//! Inter-instance mirroring.
 //!
 //! **Refused.** The binary will not start with a mirror configured
 //! (`InstanceConfig::validate`). A sync pass compares neither the source's
@@ -68,8 +68,8 @@ pub struct MirrorReport {
 /// fully-up-to-date mirror is a no-op apart from two HTTP GETs.
 ///
 /// In `mode = "full"` we mirror branches + releases + authority chain.
-/// In `mode = "release"` we mirror only releases + authority chain
-/// (§4.3): inter-release commits are not pulled, branches are not advanced,
+/// In `mode = "release"` we mirror only releases + authority chain:
+/// inter-release commits are not pulled, branches are not advanced,
 /// matching how a release-only instance is meant to behave.
 pub fn sync_mirror(
     config: &InstanceConfig,

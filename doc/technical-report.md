@@ -487,8 +487,9 @@ levcs log
 
 Self-host: see `deploy/README.md`.
 
-Read the spec: `spec/levcs-spec.pdf` (kept private until the workflow
-spec lands; ask the maintainer for a copy).
+Read the rules and the formats:
+[`authority-semantics.md`](authority-semantics.md) says who may write
+history, and [`format.md`](format.md) gives the bytes of every object.
 
 Read the code: every crate is small and documented. `crates/levcs-core`
 is the object model, `crates/levcs-merge` is the cascade,

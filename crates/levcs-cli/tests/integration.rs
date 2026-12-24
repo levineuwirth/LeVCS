@@ -139,7 +139,7 @@ fn branch_create_and_switch() {
 }
 
 /// `gc` keeps unreachable objects newer than the grace period and
-/// removes them once the period expires (§4.2.2). Drop a synthetic
+/// removes them once the period expires. Drop a synthetic
 /// hex-named file into the object store to give gc something
 /// unreachable to reason about.
 #[test]

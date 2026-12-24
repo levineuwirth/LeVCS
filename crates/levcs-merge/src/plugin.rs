@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plugin handlers (§6.4).
+//! Plugin handlers.
 //!
 //! Each plugin is a WebAssembly module loaded into a sandboxed Wasmtime
 //! runtime. The host trusts only the module's content-addressed BLAKE3 hash:
 //! before instantiation the bytes are re-hashed and compared against the
 //! configured value, so a malicious instance cannot serve a substitute
-//! module under a known plugin name (§6.4 substitution attack).
+//! module under a known plugin name (a substitution attack).
 //!
 //! ## Calling convention
 //!
@@ -62,9 +62,9 @@ use wasmtime::{
 
 use crate::handler::{ConflictRegion, MergeHandler, MergeNote, MergeResult, MergeStatus};
 
-/// Configured cap on linear memory size (64 MiB per §6.4).
+/// Configured cap on linear memory size (64 MiB).
 pub const PLUGIN_MEMORY_CAP_BYTES: usize = 64 * 1024 * 1024;
-/// Configured wall-clock cap per merge invocation (10 s per §6.4).
+/// Configured wall-clock cap per merge invocation (10 s).
 pub const PLUGIN_WALL_CAP: Duration = Duration::from_secs(10);
 /// Epoch tick interval. Drives the wall-clock interruption resolution.
 const EPOCH_TICK: Duration = Duration::from_millis(100);

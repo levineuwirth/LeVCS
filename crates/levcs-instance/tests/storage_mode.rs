@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Levi Neuwirth
 // SPDX-License-Identifier: Apache-2.0
 
-//! Instance storage-mode enforcement on push (§4.3).
+//! Instance storage-mode enforcement on push.
 //!
 //! Each test boots an in-process instance with a specific
 //! `storage_mode` and pushes a hand-built commit/release. The push
-//! must be rejected (or accepted) according to the rules in §4.3:
+//! must be rejected (or accepted) according to these rules:
 //!
 //!   * `full`     — accepts every push.
 //!   * `release`  — only `refs/releases/*` updates are accepted.

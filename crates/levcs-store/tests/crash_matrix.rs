@@ -703,15 +703,20 @@ fn representative_frame(placement: VictimPlacement, group_len: usize) -> usize {
 /// The exit code the driver must produce for a given action, so that a row
 /// which quietly ran to completion cannot be mistaken for a row whose fault
 /// fired.
-fn expected_exit_code(action: &str) -> i32 {
+fn expected_exit_code(action: &str, fault: &str) -> i32 {
     if action == "hard-exit" {
         3
     } else if action == "panic" {
         101
     } else if action == "fail" {
         65
+    } else if action == "continue" && fault != "none" {
+        // The failpoint stands aside and the fault fails the call at the site
+        // it targets. The driver exits 70, not 65, if the fault is still
+        // armed afterwards, so 65 here is the fault having been delivered.
+        65
     } else {
-        panic!("the fixture names an action the matrix cannot verify: {action:?}")
+        panic!("the fixture names a drive the matrix cannot verify: {action:?} with {fault:?}")
     }
 }
 
@@ -779,12 +784,22 @@ fn wave_a_rows_drive_to_their_expected_recovery_outcome() {
         });
         assert_eq!(
             child.exit_code,
-            Some(expected_exit_code(&plan.action)),
+            Some(expected_exit_code(&plan.action, &plan.fault)),
             "{}: the injected fault did not fire the way the fixture says it does. \
              stderr:\n{}",
             row.failpoint,
             child.stderr
         );
+        if plan.fault == "fence-eio" {
+            // The fence's own error branch, by its own words. An exit code
+            // cannot tell it from a failpoint that returned before the fence.
+            assert!(
+                child.stderr.contains("fdatasync failed"),
+                "{}: the group failed, but not because its fence did. stderr:\n{}",
+                row.failpoint,
+                child.stderr
+            );
+        }
 
         // The parent classifies, in a fresh process with a fresh descriptor.
         let reconcile = harness::run_reconcile(&root, 0, &ack_journal);
@@ -925,7 +940,10 @@ fn assert_expectations_agree(
 // ===========================================================================
 //
 // The matrix rows above reach two of the userspace faults: `ShortWrite` drives
-// `DuringFrameWriteTorn` and `FenceEio` drives `FenceFailed`. The remaining
+// `DuringFrameWriteTorn` and `FenceEio` drives `FenceFailed`. (The second was
+// not true until the `FenceFailed` row's action became `continue`: its
+// failpoint returned before the fence, and the driver now refuses a fault it
+// armed and did not deliver.) The remaining
 // ones are not decoration and are exercised here individually, because plan
 // §10 names them ("short writes, fsync errors, ENOSPC, corrupt index, corrupt
 // segment, torn tail") and because a fault that is exposed but never fired is

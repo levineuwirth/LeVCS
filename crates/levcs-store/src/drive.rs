@@ -177,7 +177,7 @@ impl DriveRecovery {
 /// lets the matrix run unprivileged in CI.
 #[cfg(feature = "failpoints")]
 pub mod faults {
-    pub use crate::sys::{arm, disarm, serial, Fault, FaultSerial};
+    pub use crate::sys::{arm, disarm, pending, serial, Fault, FaultSerial};
 }
 
 /// The power-loss model of the page cache and of directory entries, likewise

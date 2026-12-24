@@ -446,7 +446,20 @@ fn run_append(args: AppendArgs) -> ExitCode {
     println!("victim_frame={}", args.victim);
     println!("group_len={}", args.group_len);
 
-    match submit_group(args.path, &mut drive, &group, namespace) {
+    let submitted = submit_group(args.path, &mut drive, &group, namespace);
+    // A fault is consumed at the site it targets. One still armed was armed
+    // for a site this call never reached, and whatever the call returned, it
+    // did not return it because of the fault. Said here, with its own exit
+    // code, so no row can pass on an exit code another path also produces.
+    if let Some(fault) = levcs_store::drive::faults::pending(&serial) {
+        eprintln!(
+            "store-crash-driver: the armed fault {fault:?} was never delivered: the call \
+             under test did not reach the site it targets"
+        );
+        println!("driver_phase=fault_not_delivered");
+        return ExitCode::from(EX_SOFTWARE);
+    }
+    match submitted {
         Ok(sequences) => {
             // The fence returned. Acknowledgment is permitted only after the
             // acknowledgment is itself durable, so the ACK journal append and

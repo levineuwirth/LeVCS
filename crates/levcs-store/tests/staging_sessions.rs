@@ -92,9 +92,8 @@ impl Root {
 
     fn session_directory(&self, session_id: [u8; 16]) -> std::path::PathBuf {
         let shard = StoreOptions::shard_of(&NamespaceId([7; 32]), self.options.shard_count);
-        self.path()
-            .join("staging")
-            .join(format!("{shard:02}"))
+        RootLayout::new(self.path())
+            .staging_shard(shard)
             .join(hex::encode(session_id))
     }
 }

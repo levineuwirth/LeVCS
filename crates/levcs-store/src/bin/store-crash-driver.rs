@@ -51,6 +51,7 @@ use levcs_store::drive::faults::Fault;
 use levcs_store::drive::points::{Failpoint, FailpointAction};
 use levcs_store::drive::{DriveRecovery, ShardDrive, DRIVE_PREALLOCATE_BYTES};
 use levcs_store::format::{frame_total_len, FRAME_HEADER_LEN, JOURNAL_HEADER_LEN};
+use levcs_store::segment::RootLayout;
 use levcs_store::types::NamespaceId;
 
 /// The adopted-sequence property, shared with `store-bench` and with
@@ -618,10 +619,7 @@ fn run_damage(args: DamageArgs) -> ExitCode {
 /// segment footer remains structurally valid while production frame
 /// verification must reject the referenced authority.
 fn damage_sealed_frame(root: &Path, shard: u16) -> Result<PathBuf, String> {
-    let segments = root
-        .join("shards")
-        .join(format!("{shard:02}"))
-        .join("segments");
+    let segments = RootLayout::new(root).shard(shard).segments();
     let segment = only_file_with_extension(&segments, "seg")?;
     let offset = (JOURNAL_HEADER_LEN + FRAME_HEADER_LEN) as u64;
     let mut file = OpenOptions::new()
@@ -669,11 +667,9 @@ fn damage_cross_shard_journal(
     if source_shard == destination_shard {
         return Err("source and destination shards must differ".to_string());
     }
-    let shards = root.join("shards");
-    let source_dir = shards.join(format!("{source_shard:02}")).join("active");
-    let destination_dir = shards
-        .join(format!("{destination_shard:02}"))
-        .join("active");
+    let layout = RootLayout::new(root);
+    let source_dir = layout.shard(source_shard).active();
+    let destination_dir = layout.shard(destination_shard).active();
     let source = only_file_with_extension(&source_dir, "journal")?;
     let name = source
         .file_name()

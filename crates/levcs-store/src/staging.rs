@@ -1136,13 +1136,26 @@ enum SessionBusy {
     Reclaiming,
 }
 
-/// Budget one session holds. Charged once at creation from the declared
-/// totals and released exactly once when the session leaves the registry.
+/// Everything one session holds against staging's ceilings and gauges.
+///
+/// Charged by [`ProjectionStaging::charge`] and given back by
+/// [`ProjectionStaging::discharge`], and by nothing else. A release takes the
+/// whole value out of the record and leaves this type's zero behind, so a
+/// second release of the same session gives back nothing on any axis. The
+/// session slot is a field here for that reason: when it was a separate
+/// decrement, an adopted session gave its slot back at adoption and again at
+/// cleanup.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct Reservation {
+    /// The session's slot: one from creation until its occupancy ends.
+    sessions: u64,
     objects: u64,
     bytes: u64,
     files: u64,
+    /// Bytes written so far, which is compaction debt already incurred. Moves
+    /// with `SessionRecord::written_bytes` while the session is filling; that
+    /// field stays as the session's description after the debt is released.
+    written_bytes: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1551,6 +1564,7 @@ impl ProjectionStaging {
         }
 
         let reservation = Reservation {
+            sessions: 1,
             objects: binding.session.total_object_count,
             bytes: binding.session.total_object_bytes,
             files: u64::from(binding.session.chunk_count)
@@ -1558,6 +1572,7 @@ impl ProjectionStaging {
                 .ok_or_else(|| {
                     StoreError::Corruption("reconstructed staging file count overflowed".into())
                 })?,
+            written_bytes,
         };
 
         // A durable manifest artifact is the seal's own commit point, so its
@@ -1594,7 +1609,8 @@ impl ProjectionStaging {
         // An adopted session's bytes are store content, not staging occupancy.
         // Reconstructing its reservation would re-charge, on every restart, a
         // budget the adoption released — a ceiling that quietly shrinks each
-        // time the process comes back.
+        // time the process comes back. The zero covers the slot and the
+        // written bytes too: adoption released those as well.
         let reservation = match state {
             StagedSessionState::Open
             | StagedSessionState::Sealed
@@ -1674,40 +1690,75 @@ impl ProjectionStaging {
     /// Charge a reconstructed session's budget. No ceiling is evaluated; see
     /// [`Self::reconstruct`].
     fn insert_reconstructed(&self, session_id: [u8; 16], record: SessionRecord) {
-        let principal = record.principal();
-        let reservation = record.reservation;
-        let written_bytes = record.written_bytes;
         let mut registry = self.lock();
-        let entry = registry.principals.entry(principal).or_default();
-        entry.sessions += 1;
-        entry.objects += reservation.objects;
-        entry.bytes += reservation.bytes;
-        entry.files += reservation.files;
-        registry.global.sessions += 1;
-        registry.global.objects += reservation.objects;
-        registry.global.bytes += reservation.bytes;
-        registry.global.files += reservation.files;
-        registry.debt_reserved_bytes += reservation.bytes;
+        self.charge(&mut registry, record.principal(), record.reservation);
         registry.sessions.insert(session_id, record);
-        drop(registry);
+    }
+
+    /// Add `held` to `principal`'s usage, the root's, and the gauges. The only
+    /// place staging occupancy goes up, apart from the bytes a chunk adds to
+    /// a session's written debt as it lands.
+    fn charge(&self, registry: &mut Registry, principal: [u8; 32], held: Reservation) {
+        if held == Reservation::default() {
+            return;
+        }
+        let entry = registry.principals.entry(principal).or_default();
+        entry.sessions += held.sessions;
+        entry.objects += held.objects;
+        entry.bytes += held.bytes;
+        entry.files += held.files;
+        registry.global.sessions += held.sessions;
+        registry.global.objects += held.objects;
+        registry.global.bytes += held.bytes;
+        registry.global.files += held.files;
+        registry.debt_reserved_bytes += held.bytes;
 
         let counters = &self.counters;
-        counters.sessions_live.fetch_add(1, Relaxed);
-        counters
-            .reserved_objects
-            .fetch_add(reservation.objects, Relaxed);
-        counters
-            .reserved_bytes
-            .fetch_add(reservation.bytes, Relaxed);
-        counters
-            .reserved_files
-            .fetch_add(reservation.files, Relaxed);
+        counters.sessions_live.fetch_add(held.sessions, Relaxed);
+        counters.reserved_objects.fetch_add(held.objects, Relaxed);
+        counters.reserved_bytes.fetch_add(held.bytes, Relaxed);
+        counters.reserved_files.fetch_add(held.files, Relaxed);
         counters
             .compaction_debt_reserved_bytes
-            .fetch_add(reservation.bytes, Relaxed);
+            .fetch_add(held.bytes, Relaxed);
         counters
             .compaction_debt_written_bytes
-            .fetch_add(written_bytes, Relaxed);
+            .fetch_add(held.written_bytes, Relaxed);
+    }
+
+    /// Give `held` back: the only place staging occupancy goes down. Callers
+    /// take `held` out of the session's record, which is what makes a second
+    /// release of one session a release of nothing.
+    fn discharge(&self, registry: &mut Registry, principal: [u8; 32], held: Reservation) {
+        if held == Reservation::default() {
+            return;
+        }
+        if let Some(entry) = registry.principals.get_mut(&principal) {
+            entry.sessions = entry.sessions.saturating_sub(held.sessions);
+            entry.objects = entry.objects.saturating_sub(held.objects);
+            entry.bytes = entry.bytes.saturating_sub(held.bytes);
+            entry.files = entry.files.saturating_sub(held.files);
+            if entry.sessions == 0 {
+                registry.principals.remove(&principal);
+            }
+        }
+        registry.global.sessions = registry.global.sessions.saturating_sub(held.sessions);
+        registry.global.objects = registry.global.objects.saturating_sub(held.objects);
+        registry.global.bytes = registry.global.bytes.saturating_sub(held.bytes);
+        registry.global.files = registry.global.files.saturating_sub(held.files);
+        registry.debt_reserved_bytes = registry.debt_reserved_bytes.saturating_sub(held.bytes);
+
+        let counters = &self.counters;
+        counters.sessions_live.fetch_sub(held.sessions, Relaxed);
+        counters.reserved_objects.fetch_sub(held.objects, Relaxed);
+        counters.reserved_bytes.fetch_sub(held.bytes, Relaxed);
+        counters.reserved_files.fetch_sub(held.files, Relaxed);
+        counters
+            .compaction_debt_reserved_bytes
+            .fetch_sub(held.bytes, Relaxed);
+        counters
+            .compaction_debt_written_bytes
+            .fetch_sub(held.written_bytes, Relaxed);
     }
 
     /// Begin one session. Every refusal below happens before any budget is
@@ -1805,6 +1856,7 @@ impl ProjectionStaging {
         // 5. Occupancy. Ceilings and insertion under one lock acquisition.
         let directory = self.session_directory(shard_index, &session_id);
         let reservation = Reservation {
+            sessions: 1,
             objects: binding.session.total_object_count,
             bytes: binding.session.total_object_bytes,
             files: u64::from(binding.session.chunk_count)
@@ -1812,6 +1864,7 @@ impl ProjectionStaging {
                 .ok_or_else(|| {
                     StoreError::Conflict("staging session file count overflowed".into())
                 })?,
+            written_bytes: 0,
         };
         require_at_most(
             "staging_max_files_per_session",
@@ -2051,8 +2104,7 @@ impl ProjectionStaging {
                 Ok(()) => {
                     let mut registry = self.lock();
                     // The reservation was already released at adoption, so this
-                    // only drops the record. Releasing twice is why
-                    // `release_reservation_locked` zeroes as it goes.
+                    // only drops the record: what is left in it is zero.
                     self.release_locked(&mut registry, session_id);
                     drop(registry);
                     self.counters.sessions_cleaned_up.fetch_add(1, Relaxed);
@@ -2338,16 +2390,7 @@ impl ProjectionStaging {
             retry_after,
         )?;
 
-        let entry = registry.principals.entry(principal).or_default();
-        entry.sessions += 1;
-        entry.objects += reservation.objects;
-        entry.bytes += reservation.bytes;
-        entry.files += reservation.files;
-        registry.global.sessions += 1;
-        registry.global.objects += reservation.objects;
-        registry.global.bytes += reservation.bytes;
-        registry.global.files += reservation.files;
-        registry.debt_reserved_bytes += reservation.bytes;
+        self.charge(&mut registry, principal, reservation);
         registry.sessions.insert(
             session_id,
             SessionRecord {
@@ -2364,21 +2407,6 @@ impl ProjectionStaging {
                 adopted_at_shard_sequence: None,
             },
         );
-
-        let counters = &self.counters;
-        counters.sessions_live.fetch_add(1, Relaxed);
-        counters
-            .reserved_objects
-            .fetch_add(reservation.objects, Relaxed);
-        counters
-            .reserved_bytes
-            .fetch_add(reservation.bytes, Relaxed);
-        counters
-            .reserved_files
-            .fetch_add(reservation.files, Relaxed);
-        counters
-            .compaction_debt_reserved_bytes
-            .fetch_add(reservation.bytes, Relaxed);
         Ok(())
     }
 
@@ -2397,91 +2425,24 @@ impl ProjectionStaging {
     /// stays so cleanup can still identify the directory and prove, against a
     /// `CommittedRoot`, whether anything references it.
     ///
-    /// Idempotent by construction: the reservation is zeroed as it is released,
-    /// so a repeated call subtracts nothing.
+    /// Idempotent by construction: the whole reservation, slot included, is
+    /// taken out of the record as it is released, so a repeated call, or the
+    /// cleanup that later drops the record, gives back nothing.
     fn release_reservation_locked(&self, registry: &mut Registry, session_id: [u8; 16]) {
         let Some(record) = registry.sessions.get_mut(&session_id) else {
             return;
         };
-        let reservation = std::mem::take(&mut record.reservation);
-        let written_bytes = std::mem::take(&mut record.written_bytes);
+        let held = std::mem::take(&mut record.reservation);
         let principal = record.principal();
-        if let Some(entry) = registry.principals.get_mut(&principal) {
-            entry.sessions = entry.sessions.saturating_sub(1);
-            entry.objects = entry.objects.saturating_sub(reservation.objects);
-            entry.bytes = entry.bytes.saturating_sub(reservation.bytes);
-            entry.files = entry.files.saturating_sub(reservation.files);
-            if entry.sessions == 0 {
-                registry.principals.remove(&principal);
-            }
-        }
-        registry.global.sessions = registry.global.sessions.saturating_sub(1);
-        registry.global.objects = registry.global.objects.saturating_sub(reservation.objects);
-        registry.global.bytes = registry.global.bytes.saturating_sub(reservation.bytes);
-        registry.global.files = registry.global.files.saturating_sub(reservation.files);
-        registry.debt_reserved_bytes = registry
-            .debt_reserved_bytes
-            .saturating_sub(reservation.bytes);
-
-        let counters = &self.counters;
-        counters.sessions_live.fetch_sub(1, Relaxed);
-        counters
-            .reserved_objects
-            .fetch_sub(reservation.objects, Relaxed);
-        counters
-            .reserved_bytes
-            .fetch_sub(reservation.bytes, Relaxed);
-        counters
-            .reserved_files
-            .fetch_sub(reservation.files, Relaxed);
-        counters
-            .compaction_debt_reserved_bytes
-            .fetch_sub(reservation.bytes, Relaxed);
-        counters
-            .compaction_debt_written_bytes
-            .fetch_sub(written_bytes, Relaxed);
+        self.discharge(registry, principal, held);
     }
 
+    /// Drop a session's record and give back whatever it still holds.
     fn release_locked(&self, registry: &mut Registry, session_id: [u8; 16]) {
         let Some(record) = registry.sessions.remove(&session_id) else {
             return;
         };
-        let principal = record.principal();
-        let reservation = record.reservation;
-        if let Some(entry) = registry.principals.get_mut(&principal) {
-            entry.sessions = entry.sessions.saturating_sub(1);
-            entry.objects = entry.objects.saturating_sub(reservation.objects);
-            entry.bytes = entry.bytes.saturating_sub(reservation.bytes);
-            entry.files = entry.files.saturating_sub(reservation.files);
-            if entry.sessions == 0 {
-                registry.principals.remove(&principal);
-            }
-        }
-        registry.global.sessions = registry.global.sessions.saturating_sub(1);
-        registry.global.objects = registry.global.objects.saturating_sub(reservation.objects);
-        registry.global.bytes = registry.global.bytes.saturating_sub(reservation.bytes);
-        registry.global.files = registry.global.files.saturating_sub(reservation.files);
-        registry.debt_reserved_bytes = registry
-            .debt_reserved_bytes
-            .saturating_sub(reservation.bytes);
-
-        let counters = &self.counters;
-        counters.sessions_live.fetch_sub(1, Relaxed);
-        counters
-            .reserved_objects
-            .fetch_sub(reservation.objects, Relaxed);
-        counters
-            .reserved_bytes
-            .fetch_sub(reservation.bytes, Relaxed);
-        counters
-            .reserved_files
-            .fetch_sub(reservation.files, Relaxed);
-        counters
-            .compaction_debt_reserved_bytes
-            .fetch_sub(reservation.bytes, Relaxed);
-        counters
-            .compaction_debt_written_bytes
-            .fetch_sub(record.written_bytes, Relaxed);
+        self.discharge(registry, record.principal(), record.reservation);
     }
 
     /// Create the session directory and write the durable session record, on a
@@ -2807,6 +2768,7 @@ impl ProjectionStageSession {
         );
         record.written_objects += object_count;
         record.written_bytes += object_bytes;
+        record.reservation.written_bytes += object_bytes;
         drop(registry);
         staging
             .counters
@@ -2839,6 +2801,7 @@ impl ProjectionStageSession {
                 record.chunks.remove(&ordinal);
                 record.written_objects -= object_count;
                 record.written_bytes -= object_bytes;
+                record.reservation.written_bytes -= object_bytes;
                 drop(registry);
                 staging
                     .counters
@@ -5067,6 +5030,115 @@ mod b3_tests {
             1,
             "and a root that has reached it reclaims, so the position reconstructed as \
              itself rather than as something unreachable"
+        );
+    }
+
+    /// Begin, fill, seal and adopt one session at shard sequence 7.
+    fn adopt(staging: &Arc<ProjectionStaging>, session_id: [u8; 16]) {
+        let (binding, chunk) = sealable(session_id);
+        let session = staging.begin(binding, 0).expect("begin");
+        session.put_chunk(&chunk, 0).expect("put");
+        session.seal(0).expect("seal");
+        session
+            .finalize(0)
+            .expect("finalize")
+            .handle
+            .finish(ProjectionAdoptionOutcome::Adopted {
+                committed_shard_sequence: 7,
+            })
+            .expect("record the adoption");
+    }
+
+    /// An adopted session leaves staging's occupancy at adoption and leaves
+    /// the registry at cleanup. Both steps gave back its session slot, so the
+    /// count of live sessions fell by two for one session: the next session
+    /// to leave wrapped the gauge, and a principal with another session still
+    /// open lost its usage record with the first cleanup.
+    #[test]
+    fn an_adopted_session_gives_its_slot_back_once() {
+        let directory = TempDir::new().unwrap();
+        let (options, lock) = layout(&directory);
+        let staging = ProjectionStaging::open(
+            Arc::clone(&lock),
+            options,
+            Arc::new(DurabilityCounters::default()),
+        )
+        .expect("staging opens");
+
+        let mut other = binding([42; 16], HOUR_MICROS);
+        other.session.final_operation_id = [43; 16];
+        let other = staging
+            .begin(other, 0)
+            .expect("a second session, same actor");
+        adopt(&staging, [41; 16]);
+        assert_eq!(staging.counters().snapshot().sessions_live, 1);
+
+        assert_eq!(
+            staging
+                .cleanup_unreferenced(&root_at(&[], 7))
+                .expect("cleanup"),
+            1
+        );
+        let after = staging.counters().snapshot();
+        assert_eq!(
+            after.sessions_live, 1,
+            "the open session is still live after the adopted one is cleaned up"
+        );
+        assert!(after.reserved_bytes > 0, "and still holds its reservation");
+
+        other.abort().expect("abort");
+        let empty = staging.counters().snapshot();
+        assert_eq!(
+            empty.sessions_live, 0,
+            "nothing is left, and nothing wrapped"
+        );
+        assert_eq!(empty.reserved_bytes, 0);
+    }
+
+    /// What an adopted session costs does not depend on whether the process
+    /// has restarted since. Adoption released its slot and its written bytes;
+    /// reconstruction charged both again.
+    #[test]
+    fn an_adopted_session_costs_the_same_before_and_after_a_reopen() {
+        let directory = TempDir::new().unwrap();
+        let (options, lock) = layout(&directory);
+        let open = || {
+            ProjectionStaging::open(
+                Arc::clone(&lock),
+                options.clone(),
+                Arc::new(DurabilityCounters::default()),
+            )
+            .expect("staging opens")
+        };
+        let occupancy = |staging: &Arc<ProjectionStaging>| {
+            let counters = staging.counters().snapshot();
+            (
+                counters.sessions_live,
+                counters.reserved_bytes,
+                counters.compaction_debt_reserved_bytes,
+                counters.compaction_debt_written_bytes,
+            )
+        };
+
+        let before = {
+            let staging = open();
+            adopt(&staging, [44; 16]);
+            occupancy(&staging)
+        };
+        assert_eq!(before, (0, 0, 0, 0), "an adopted session occupies nothing");
+
+        let staging = open();
+        assert_eq!(occupancy(&staging), before);
+        assert_eq!(
+            staging
+                .cleanup_unreferenced(&root_at(&[], 7))
+                .expect("cleanup"),
+            1
+        );
+        assert_eq!(
+            occupancy(&staging),
+            before,
+            "and cleanup gives back nothing more"
         );
     }
 

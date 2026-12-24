@@ -347,6 +347,13 @@ mod tests {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
+        // A filter that matches no test also exits 0, so a rename of this
+        // test or its module would otherwise leave it passing on nothing.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "the child ran no test under this test's name: {stdout}"
+        );
     }
 
     /// Branches and releases are listed at any depth, by their names under

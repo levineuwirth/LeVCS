@@ -446,4 +446,11 @@ fn a_deeply_nested_branch_is_served_without_recursion() {
         child.status,
         String::from_utf8_lossy(&child.stderr)
     );
+    // A filter that matches no test also exits 0, so a rename of this test
+    // would otherwise leave it passing on nothing.
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the child ran no test under this test's name: {stdout}"
+    );
 }

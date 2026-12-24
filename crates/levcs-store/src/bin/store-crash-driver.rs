@@ -187,22 +187,44 @@ fn short_write_prefix_for(victim: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 /// Which API the scripted group goes through.
+///
+/// One variant, because the child has one path. The type stays so that the
+/// submission call remains the only thing a second path would change.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DrivePath {
     /// Wave A: the `store-internals` journal seam.
     Drive,
-    /// Wave B: the production `StoreEngine::submit`.
-    Submit,
 }
 
 impl DrivePath {
-    fn parse(value: &str) -> Option<Self> {
-        if value == "drive" {
-            Some(DrivePath::Drive)
-        } else if value == "submit" {
-            Some(DrivePath::Submit)
-        } else {
-            None
+    /// `submit` is refused here, as a usage error, and not accepted and failed
+    /// later: a path that ran as far as building a root and then returned the
+    /// store-refusal exit code could not be told from a store that refused.
+    ///
+    /// B1's engine landed, and the eight Wave B failpoint rows are driven
+    /// through `StoreEngine::submit` in `tests/crash_matrix.rs`, in process,
+    /// because the four fields those rows add are statements about a *live*
+    /// engine that a dead child cannot be asked about (scope 6.6 deliverable
+    /// 2).
+    ///
+    /// What is still missing, and is a named carry-forward rather than a
+    /// closed item: the `HardExit` and `SIGKILL` paths. Those need the engine
+    /// *in the child*, so that `_exit(3)` and `kill -9` land inside a real
+    /// publication rather than inside a journal append. Wiring it is more than
+    /// a call swap: the child has to build a signer, a validated transaction,
+    /// and a root. Until then `scripts/verify-store-recovery.sh`'s randomized
+    /// cycles kill a writer at the journal seam, and that is what its numbers
+    /// mean.
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "drive" => Ok(DrivePath::Drive),
+            "submit" => Err(
+                "--path submit is not wired into this driver: the child process drives the \
+                 journal seam only. The Wave B rows go through StoreEngine::submit in \
+                 process, in tests/crash_matrix.rs."
+                    .to_string(),
+            ),
+            other => Err(format!("--path must be drive, not {other:?}")),
         }
     }
 }
@@ -236,27 +258,6 @@ fn submit_group(
                 .append_group_and_fence(&frames)
                 .map_err(|e| format!("append_group_and_fence: {e}"))
         }
-        // B1's engine landed, and the eight Wave B failpoint rows are driven
-        // through `StoreEngine::submit` — in `tests/crash_matrix.rs`, in
-        // process, because the four fields those rows add are statements about
-        // a *live* engine that a dead child cannot be asked about (scope 6.6
-        // deliverable 2).
-        //
-        // What is still missing here, and is a named carry-forward rather than
-        // a closed item: the `HardExit` and `SIGKILL` paths. Those need the
-        // engine *in the child*, so that `_exit(3)` and `kill -9` land inside a
-        // real publication rather than inside a journal append. Wiring it is
-        // more than a call swap — the child has to build a signer, a validated
-        // transaction, and a root, and `StoreEngine::open` still cannot create
-        // one — so it is reported instead of half-done. Until then
-        // `scripts/verify-store-recovery.sh`'s randomized cycles kill a writer
-        // at the journal seam, and that is what its numbers mean.
-        DrivePath::Submit => Err(
-            "the submit path is not wired into the child process yet: the Wave B rows are \
-             driven in-process by tests/crash_matrix.rs, and the SIGKILL soak still drives \
-             the journal seam. Reported as a carry-forward, not silently substituted."
-                .to_string(),
-        ),
     }
 }
 
@@ -1027,13 +1028,13 @@ store-crash-driver <append|damage|soak|reconcile> [flags]
 
   append     --root P --shard N [--shard-count N] [--create] --seed U64
              --group-len N [--victim N] [--point NAME] [--action ACTION]
-             [--fault FAULT] [--ack-journal P] [--path drive|submit]
+             [--fault FAULT] [--ack-journal P] [--path drive]
              [--seal] [--seal-fault FAULT] [--power-loss MODE]
   damage     --root P --kind sealed-frame-corruption [--shard N]
   damage     --root P --kind cross-shard-journal-movement
              [--source-shard N] [--destination-shard N]
   soak       --root P --shard N [--shard-count N] --seed U64 --group-len N
-             --ack-journal P [--max-groups N] [--path drive|submit]
+             --ack-journal P [--max-groups N] [--path drive]
              [--power-loss MODE]
   reconcile  --root P --shard N [--ack-journal P] [--fault FAULT]
 
@@ -1094,8 +1095,7 @@ fn dispatch(args: &Args) -> Result<ExitCode, String> {
             None => FailpointAction::HardExit,
         };
         let fault = parse_fault(args.get("fault").unwrap_or("none"), victim)?;
-        let path = DrivePath::parse(args.get("path").unwrap_or("drive"))
-            .ok_or_else(|| "--path must be drive or submit".to_string())?;
+        let path = DrivePath::parse(args.get("path").unwrap_or("drive"))?;
         return Ok(run_append(AppendArgs {
             root: PathBuf::from(args.required("root")?),
             shard: args.parsed::<u16>("shard", 0)?,
@@ -1116,8 +1116,7 @@ fn dispatch(args: &Args) -> Result<ExitCode, String> {
     }
 
     if args.subcommand == "soak" {
-        let path = DrivePath::parse(args.get("path").unwrap_or("drive"))
-            .ok_or_else(|| "--path must be drive or submit".to_string())?;
+        let path = DrivePath::parse(args.get("path").unwrap_or("drive"))?;
         return Ok(run_soak(SoakArgs {
             root: PathBuf::from(args.required("root")?),
             shard: args.parsed::<u16>("shard", 0)?,

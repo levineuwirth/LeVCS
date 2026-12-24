@@ -1883,6 +1883,43 @@ The integration suite's `cleanup_is_deferred_and_names_its_deliverable` is repla
 deleted — the distinction it stood for, that "nothing to do" and "cannot answer yet" are
 different results, is now asserted the other way round at the public surface.
 
+##### Contract review 2026-12-24-B
+
+`store-bench`, after contract review 2026-12-24-A. That review left the harness reading
+nothing about the ceiling it introduced.
+
+**Cadence.** The measured window took a checkpoint once a second, and every checkpoint seals a
+segment. A measured run now takes its cadence from the two intervals in the options the store
+opened with, `checkpoint_interval_transactions` and `checkpoint_interval_bytes`, whichever is
+reached first since the last checkpoint. Nothing in the store reads those two options; the
+harness is their first reader. `--checkpoint-interval-millis` remains on `emit-skeleton`, a
+second by default, and `run` refuses it.
+
+By arithmetic from scope 8.2, not from a run: twenty minutes at 75,000 commits a second writes
+about 226 GB of journal. The harness opens the store with 64 MiB journals, so rotation alone
+seals about 3,400 segments, all in one shard in the two single-repository topologies. Once a
+second for 1,200 seconds adds 1,200 and passes 4,096. The store intervals add at most about
+140: 90 by transactions and 52 by bytes, if neither ever resets the other.
+
+**Descriptors.** A measured run is refused before it builds a root when the soft limit on open
+files is below what a store at its ceiling can pin: per shard, the retained segments, the
+index runs and sixteen more, and sixty-four for the process. A rehearsal records the limit
+and is not refused.
+
+**The bundle.** On the submit path, `resources.configured_ceilings` gains
+`max_retained_segments`, the two checkpoint intervals, `open_file_limit`, and
+`rehearsal_checkpoint_period_millis` when a fixed period was used.
+`resources.observed_peaks` gains `retained_segments_per_shard`, the most any shard's manifest
+named at the closing reopen. `resources.open_fds` is counted when the window closes and is no
+longer a constant. Both objects already admitted further numbers, so
+`bench/result-schema.json` is unchanged. The journal seam has no engine and writes none of
+these; its `open_fds` is still zero.
+
+**Not covered.** The 64 MiB journal is the harness's choice and leaves nearly 600 segments of
+room in the single-repository topologies by the arithmetic above; a 256 MiB journal, the
+store's default, would leave about 3,100. No run has reached the ceiling. The schema does not
+require the new fields, so a bundle without them still validates.
+
 ##### Contract review 2026-12-24-A
 
 `options.rs`, the writer's admission in `engine.rs`, and recovery's generation-artifact scan.

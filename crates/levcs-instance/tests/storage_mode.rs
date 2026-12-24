@@ -50,7 +50,7 @@ async fn start(
         root: root.clone(),
         storage_mode: mode.into(),
         federation_peers: Vec::new(),
-        allowed_handlers: Vec::new(),
+        allowed_handlers: levcs_instance::default_allowed_handlers(),
         mirrors: Vec::new(),
         creators,
         limits: Default::default(),

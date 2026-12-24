@@ -224,9 +224,21 @@ async fn builtin_only_policy_admits_clean_push() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builtin_only_policy_rejects_disallowed_plugin_handler() {
+    assert_plugin_handler_refused(vec!["builtin".into()]).await;
+}
+
+/// The configuration a caller gets without naming an allowlist is the one
+/// the binary serves with. The library's default used to be an empty list,
+/// which turns the check off, so a test built on it ran an instance that
+/// production never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_configuration_rejects_a_disallowed_plugin_handler() {
+    assert_plugin_handler_refused(InstanceConfig::default().allowed_handlers).await;
+}
+
+async fn assert_plugin_handler_refused(allowed_handlers: Vec<String>) {
     let setup = build_genesis();
-    let (addr, task, root) =
-        start(vec!["builtin".into()], vec![setup.sk.public().to_levcs()]).await;
+    let (addr, task, root) = start(allowed_handlers, vec![setup.sk.public().to_levcs()]).await;
     let base = format!("http://{addr}/levcs/v1");
 
     let merge_record_toml = r#"schema_version = 1

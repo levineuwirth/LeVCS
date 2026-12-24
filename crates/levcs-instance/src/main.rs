@@ -183,7 +183,7 @@ async fn main() -> std::io::Result<()> {
         federation_peers: file.federation_peers.unwrap_or_default(),
         allowed_handlers: file
             .allowed_handlers
-            .unwrap_or_else(|| vec!["builtin".into()]),
+            .unwrap_or_else(levcs_instance::default_allowed_handlers),
         mirrors: file.mirrors.unwrap_or_default(),
         creators: file.creators.unwrap_or_default(),
         limits: file.limits.unwrap_or_default(),

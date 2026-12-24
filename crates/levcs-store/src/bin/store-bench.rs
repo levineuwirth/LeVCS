@@ -2308,6 +2308,8 @@ pub struct BundleInputs {
     pub nvme_temperature_celsius: Option<f64>,
     pub one_minute_windows: Vec<f64>,
     pub windows_meeting_target_percent: f64,
+    /// Whole one-minute windows whose rate fell below 90% of the target.
+    pub windows_below_floor_count: u64,
     pub ack_journal_digest: String,
     pub acknowledged_loss: u64,
     pub torn_transactions: u64,
@@ -2387,6 +2389,39 @@ impl Outcome {
 /// conditional the schema encodes.
 pub const STORAGE_PRIMITIVE_P99_CEILING_MICROS: u64 = 50_000;
 
+/// Section 3's window rule over the whole one-minute windows a run recorded.
+struct WindowRule {
+    /// Commits per second in each window.
+    rates: Vec<f64>,
+    /// The share of windows at or above the target rate.
+    meeting_target_percent: f64,
+    /// Windows below 90% of the target rate. One fails the rule outright.
+    below_floor_count: u64,
+}
+
+/// Both halves of the rule, each as what was observed.
+///
+/// The schema has a field for each. The percentage used to be set to zero
+/// when any window fell below the floor, to stand for the breach, while the
+/// count was written as a constant zero: a run with nineteen windows at
+/// target and one below the floor reported 0% and no breach, which is neither
+/// figure. `storage_primitive_outcome` now fails on the count itself.
+fn window_rule(window_commits: &[u64], target_rate: f64) -> WindowRule {
+    let rates: Vec<f64> = window_commits
+        .iter()
+        .map(|commits| *commits as f64 / 60.0)
+        .collect();
+    let meeting = rates.iter().filter(|r| **r >= target_rate).count();
+    let floor = target_rate * 0.90;
+    let below_floor_count = rates.iter().filter(|r| **r < floor).count() as u64;
+    let meeting_target_percent = (meeting as f64 / rates.len() as f64) * 100.0;
+    WindowRule {
+        rates,
+        meeting_target_percent,
+        below_floor_count,
+    }
+}
+
 /// Derive the outcome from what was measured, never from what was hoped.
 ///
 /// A ceiling miss is a `fail` even for a skeleton: a bundle that calls itself
@@ -2415,6 +2450,7 @@ pub const STORAGE_PRIMITIVE_P99_CEILING_MICROS: u64 = 50_000;
 pub fn storage_primitive_outcome(inputs: &BundleInputs, conditions: &RunConditions) -> Outcome {
     if inputs.latency_p99 > STORAGE_PRIMITIVE_P99_CEILING_MICROS
         || inputs.windows_meeting_target_percent < 95.0
+        || inputs.windows_below_floor_count > 0
     {
         return Outcome::Fail;
     }
@@ -2794,7 +2830,10 @@ pub fn assemble_bundle(
             "windows_meeting_target_percent".into(),
             J::Float(inputs.windows_meeting_target_percent),
         ),
-        ("windows_below_floor_count".into(), jint(0i128)),
+        (
+            "windows_below_floor_count".into(),
+            jint(i128::from(inputs.windows_below_floor_count)),
+        ),
     ]);
 
     let counts = J::Object(vec![
@@ -5810,40 +5849,25 @@ fn emit_bundle(
     // evaluated over a synthesized window would state the rule as met without
     // having tested it.
     let target_rate = target_rate as f64;
-    let (window_rates, windows_meeting_target) = if run.window_commits.is_empty() {
-        if !skeleton {
-            return Err(format!(
-                "refusing to emit a measured bundle: the run recorded no whole one-minute \
+    let (window_rates, windows_meeting_target, windows_below_floor) =
+        if run.window_commits.is_empty() {
+            if !skeleton {
+                return Err(format!(
+                    "refusing to emit a measured bundle: the run recorded no whole one-minute \
                  window (it ran for {seconds}s). Section 3's rule is about one-minute \
                  windows, and a run too short to contain one cannot have met it. Pass \
                  --seconds 60 or more, or emit-skeleton if a rehearsal was intended."
-            ));
-        }
-        (vec![rate], 100.0)
-    } else {
-        let rates: Vec<f64> = run
-            .window_commits
-            .iter()
-            .map(|commits| *commits as f64 / 60.0)
-            .collect();
-        // Both halves of the rule. The percentage is what the schema records;
-        // the floor is checked here because a single window below 90% of target
-        // fails §3 outright however good the percentage is, and nothing
-        // downstream would notice it.
-        let meeting = rates.iter().filter(|r| **r >= target_rate).count();
-        let percent = (meeting as f64 / rates.len() as f64) * 100.0;
-        let floor = target_rate * 0.90;
-        let percent = if rates.iter().any(|r| *r < floor) {
-            // Reported as a failure of the rule rather than as a separate
-            // field, because the schema has one number for it and a bundle that
-            // passed the percentage while dipping below the floor must not read
-            // as having met the rule.
-            0.0
+                ));
+            }
+            (vec![rate], 100.0, 0)
         } else {
-            percent
+            let rule = window_rule(&run.window_commits, target_rate);
+            (
+                rule.rates,
+                rule.meeting_target_percent,
+                rule.below_floor_count,
+            )
         };
-        (rates, percent)
-    };
 
     let histogram_input = run.latency.canonical_text();
 
@@ -5893,6 +5917,7 @@ fn emit_bundle(
         nvme_temperature_celsius: run.nvme_temperature_peak_celsius,
         one_minute_windows: window_rates.clone(),
         windows_meeting_target_percent: windows_meeting_target,
+        windows_below_floor_count: windows_below_floor,
         ack_journal_digest: run.ack_journal_digest.clone(),
         acknowledged_loss: run.acknowledged_loss,
         torn_transactions: run.torn_transactions,
@@ -8306,6 +8331,28 @@ sys.exit(1 if errors else 0)
             schema_errors(&build_bundle(&repo_root(), &workload, &inputs).expect("bundle"));
         assert!(errors.is_empty(), "{}", errors.join("\n"));
 
+        // So is one window below the floor, however good the percentage: the
+        // count is recorded as what it was, and it alone fails the run.
+        let mut inputs = skeleton_inputs();
+        inputs.skeleton = false;
+        inputs.windows_meeting_target_percent = 95.0;
+        inputs.windows_below_floor_count = 1;
+        assert_eq!(
+            storage_primitive_outcome(&inputs, &conditions),
+            Outcome::Fail
+        );
+        let bundle = build_bundle(&repo_root(), &workload, &inputs).expect("bundle");
+        assert!(
+            bundle.contains("\"windows_below_floor_count\": 1"),
+            "{bundle}"
+        );
+        assert!(
+            bundle.contains("\"windows_meeting_target_percent\": 95"),
+            "{bundle}"
+        );
+        let errors = schema_errors(&bundle);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+
         // A run that missed no ceiling is still not a pass, and the reason is
         // contract review 2026-07-28-C rather than a ceiling: `outcome: "pass"`
         // requires `environment_fidelity: "reference_profile"` at every gate,
@@ -8805,6 +8852,28 @@ sys.exit(1 if errors else 0)
         }
     }
 
+    /// Section 3's two halves are reported apart. Twenty windows, nineteen at
+    /// target and one at 85% of it: 95% of the windows met the target and one
+    /// fell below the floor. The percentage used to be zeroed to stand for the
+    /// breach while the count stayed zero, so the bundle held neither figure.
+    #[test]
+    fn a_window_below_the_floor_is_counted_and_the_percentage_is_left_alone() {
+        let target = 100.0;
+        let mut commits = vec![6_000u64; 19];
+        commits.push(5_100);
+        let rule = window_rule(&commits, target);
+        assert_eq!(rule.rates.len(), 20);
+        assert_eq!(rule.meeting_target_percent, 95.0);
+        assert_eq!(rule.below_floor_count, 1);
+
+        // Between the floor and the target: misses the target, breaches nothing.
+        let mut commits = vec![6_000u64; 14];
+        commits.push(5_700);
+        let rule = window_rule(&commits, target);
+        assert!((rule.meeting_target_percent - 93.333).abs() < 0.01);
+        assert_eq!(rule.below_floor_count, 0);
+    }
+
     fn skeleton_inputs() -> BundleInputs {
         BundleInputs {
             observations: drive_observations(),
@@ -8830,6 +8899,7 @@ sys.exit(1 if errors else 0)
             nvme_temperature_celsius: Some(35.0),
             one_minute_windows: vec![3.0],
             windows_meeting_target_percent: 100.0,
+            windows_below_floor_count: 0,
             ack_journal_digest: digest_hex(b"test"),
             acknowledged_loss: 0,
             torn_transactions: 0,

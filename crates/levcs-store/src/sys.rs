@@ -1050,6 +1050,15 @@ pub mod power_loss {
         graveyard: PathBuf,
         /// The next name in the graveyard.
         buried: u64,
+        /// Every directory an `rmdir` was logged for, held open. A directory
+        /// has no second name to be kept by, so this is its grave: while one
+        /// of these is open the filesystem cannot give the directory's inode
+        /// number to a new one. Directories are told apart by that number,
+        /// and ext4 and xfs hand a freed number straight back, so without
+        /// this a directory removed and made again under the model was the
+        /// same directory to the log, and `apply` undid the old one's changes
+        /// in the new one.
+        removed: Vec<File>,
         /// Files this process changed since their last fence.
         dirty: HashMap<Inode, Dirty>,
     }
@@ -1231,6 +1240,7 @@ pub mod power_loss {
             scope,
             graveyard,
             buried,
+            removed: Vec::new(),
             dirty: HashMap::new(),
         });
         Ok(())
@@ -1468,6 +1478,10 @@ pub mod power_loss {
                     let Some(subject) = lstat(path)?.filter(Metadata::is_dir) else {
                         return Ok(());
                     };
+                    // Before the record, as a grave is linked before the
+                    // record that names it: no logged removal leaves a number
+                    // free for reuse.
+                    self.removed.push(File::open(path)?);
                     self.log_change(Change {
                         kind: RMDIR,
                         subject: inode_of(&subject),
@@ -1926,11 +1940,22 @@ pub mod power_loss {
         // logged `rmdir` to say a directory was removed also trusted one the
         // kernel refused, or one its writer died before making. A rename
         // never crosses directories, so `to` is in the same one.
+        // A removed directory's number stays taken only while the process
+        // that removed it lives, so by now it may be free, and a directory
+        // this `apply` makes can be handed it. A change that names such a
+        // number without being mapped through `recreated` was made in the
+        // directory that had the number before, and that one is gone.
         let directory = name.parent().unwrap_or(root);
-        let made_in = recreated
-            .get(&change.parent)
-            .copied()
-            .unwrap_or(change.parent);
+        let made_in = match recreated.get(&change.parent) {
+            Some(stand_in) => *stand_in,
+            None if recreated
+                .values()
+                .any(|reissued| *reissued == change.parent) =>
+            {
+                return Ok(false)
+            }
+            None => change.parent,
+        };
         match std::fs::metadata(directory) {
             Ok(found) if inode_of(&found) == made_in => {}
             Ok(_) => return Ok(false),
@@ -2654,6 +2679,54 @@ mod power_loss_tests {
 
         apply(&machine);
         assert_eq!(names(&machine), ["d/", "f"]);
+    }
+
+    /// The same, with the new `d` removed again and that removal not fenced.
+    /// `apply` then makes a third `d` to stand in for the second, and on a
+    /// filesystem that reuses inode numbers it can be handed the first one's.
+    /// The first `d`'s unfenced unlink is still not a change to it.
+    #[test]
+    fn a_directory_apply_recreates_does_not_receive_an_older_ones_files() {
+        let serial = serial();
+        let (machine, _file) = machine();
+        let d = machine.root.join("d");
+        std::fs::create_dir(&d).expect("durable directory");
+        std::fs::write(d.join("y"), b"old").expect("durable file");
+        arm(&serial, &machine, Fences::Honoured);
+        unlink(&d.join("y")).expect("unlink, unfenced in the old d");
+        remove_dir(&d).expect("rmdir");
+        fsync_dir(&machine.root, &machine.counters).expect("the rmdir is durable");
+        create_dir(&d).expect("mkdir again");
+        fsync_dir(&machine.root, &machine.counters).expect("the new d is durable");
+        remove_dir(&d).expect("rmdir again, unfenced");
+        power_loss::disarm(&serial);
+
+        apply(&machine);
+        assert_eq!(names(&machine), ["d/", "f"]);
+    }
+
+    /// While the model is armed a removed directory's inode number is not
+    /// given to another: the model keeps the directory open. That is what
+    /// lets the log tell a directory from one made later under its name.
+    #[test]
+    fn a_removed_directorys_inode_number_is_not_reused_while_armed() {
+        use std::os::unix::fs::MetadataExt;
+        let serial = serial();
+        let (machine, _file) = machine();
+        arm(&serial, &machine, Fences::Honoured);
+        let mut seen = std::collections::HashSet::new();
+        for round in 0..64 {
+            let d = machine.root.join("d");
+            create_dir(&d).expect("mkdir");
+            let inode = std::fs::metadata(&d).expect("stat").ino();
+            assert!(
+                seen.insert(inode),
+                "round {round}: inode {inode} was given to a second directory"
+            );
+            remove_dir(&d).expect("rmdir");
+        }
+        power_loss::disarm(&serial);
+        apply(&machine);
     }
 
     /// Found in review. Every step of the new `x` is fenced; only the old

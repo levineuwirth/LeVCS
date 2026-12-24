@@ -1016,6 +1016,133 @@ pub enum UniquenessCheck {
     NotPerformed,
 }
 
+/// When a run takes its checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointCadence {
+    /// The store's own intervals, read from the options it was opened with: a
+    /// checkpoint once `checkpoint_interval_transactions` have been
+    /// acknowledged, or `checkpoint_interval_bytes` written, since the last.
+    /// A measured run has no other cadence.
+    StoreIntervals,
+    /// A fixed period, for a rehearsal too short to reach either interval.
+    /// Recorded in the bundle, so a run that used it says so.
+    Every(Duration),
+}
+
+/// One reading of what the store intervals are measured from.
+#[derive(Clone, Copy, Debug)]
+struct CheckpointMark {
+    at: Instant,
+    acknowledged: u64,
+    bytes_written: u64,
+}
+
+/// Whether a checkpoint is due, `since` the last one, as of `now`.
+fn checkpoint_is_due(
+    cadence: CheckpointCadence,
+    since: &CheckpointMark,
+    now: &CheckpointMark,
+    interval_transactions: u64,
+    interval_bytes: u64,
+) -> bool {
+    match cadence {
+        CheckpointCadence::Every(period) => now.at.duration_since(since.at) >= period,
+        CheckpointCadence::StoreIntervals => {
+            now.acknowledged.saturating_sub(since.acknowledged) >= interval_transactions
+                || now.bytes_written.saturating_sub(since.bytes_written) >= interval_bytes
+        }
+    }
+}
+
+/// What a run configured and observed about the capacity the segment ceiling
+/// bounds. Contract review 2026-12-24-A: a retained segment is never retired
+/// in Phase 1 and each one holds an open file, so a bundle that does not say
+/// how many there were, against what ceiling and what descriptor limit, cannot
+/// be compared with another run's.
+///
+/// The submit path's only: the journal seam has no engine, no checkpoint and
+/// no retained segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentCapacity {
+    /// `StoreOptions::max_retained_segments`, read back from the options the
+    /// store was opened with. Per shard.
+    pub max_retained_segments: u32,
+    /// The most segments any one shard retained, read from the reopened root.
+    /// Nothing retires a segment, so the closing count is the peak.
+    pub retained_segments_peak: u64,
+    /// The store's two checkpoint intervals, read back the same way.
+    pub checkpoint_interval_transactions: u64,
+    pub checkpoint_interval_bytes: u64,
+    /// The fixed period, when the run was a rehearsal that used one.
+    pub checkpoint_period_millis: Option<u64>,
+    /// The soft limit on open files this process ran under.
+    pub open_file_limit: u64,
+    /// Descriptors this process held when the measured window closed, with
+    /// the store still open.
+    pub open_fds: u64,
+}
+
+/// The descriptors a store at its segment ceiling can pin, with room for the
+/// harness: per shard every retained segment and every index run, sixteen for
+/// its journal, manifests and checkpoints, and sixty-four for the process.
+/// An estimate from above, so that the limit cannot bind before the ceiling.
+fn descriptors_a_full_store_needs(shards: u16, options: &levcs_store::StoreOptions) -> u64 {
+    u64::from(shards)
+        * (u64::from(options.max_retained_segments) + u64::from(options.max_index_runs) + 16)
+        + 64
+}
+
+/// Refuses a limit on open files that a store at its segment ceiling would
+/// meet first.
+fn descriptor_headroom(
+    limit: u64,
+    shards: u16,
+    options: &levcs_store::StoreOptions,
+) -> Result<(), String> {
+    let needed = descriptors_a_full_store_needs(shards, options);
+    if limit >= needed {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to measure: this process may hold {limit} open files, and {shards} \
+         shard(s) at the segment ceiling of {} can pin {needed}. A store that runs out of \
+         descriptors fails in the middle of the window, on whichever open comes next. \
+         Raise the limit (`ulimit -n {needed}`) and run again.",
+        options.max_retained_segments
+    ))
+}
+
+/// The soft limit on open files, from the text of `/proc/self/limits`.
+/// `None` when the line is absent or does not read as a limit.
+fn parse_open_file_limit(limits: &str) -> Option<u64> {
+    let line = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?;
+    match line.split_whitespace().next()? {
+        "unlimited" => Some(u64::MAX),
+        soft => soft.parse().ok(),
+    }
+}
+
+/// The soft limit on open files this process runs under.
+fn open_file_limit() -> Result<u64, String> {
+    let limits = std::fs::read_to_string("/proc/self/limits")
+        .map_err(|error| format!("reading /proc/self/limits failed: {error}"))?;
+    parse_open_file_limit(&limits).ok_or_else(|| {
+        "/proc/self/limits has no readable \"Max open files\" line, so the descriptor \
+         limit this run is held to is unknown"
+            .to_string()
+    })
+}
+
+/// Descriptors this process holds now, counted from `/proc/self/fd`. The
+/// handle the count is read through is not counted.
+fn count_open_fds() -> Result<u64, String> {
+    let entries = std::fs::read_dir("/proc/self/fd")
+        .map_err(|error| format!("counting open descriptors in /proc/self/fd failed: {error}"))?;
+    Ok((entries.count() as u64).saturating_sub(1))
+}
+
 /// What a measured run observed about itself, whichever path produced it.
 ///
 /// Everything here is recorded at the site that performed the thing it
@@ -1028,6 +1155,8 @@ pub struct RunFacts {
     pub index: IndexObservation,
     pub configured_max_index_runs: u32,
     pub default_max_index_runs: u32,
+    /// `None` on the journal seam, which has no engine.
+    pub capacity: Option<SegmentCapacity>,
     pub receipts: ReceiptComparison,
     pub objects_new_counted: bool,
     pub uniqueness: UniquenessCheck,
@@ -1046,6 +1175,8 @@ pub struct RunObservations {
     /// comparison below is against the library's default rather than against a
     /// number this file writes twice.
     pub default_max_index_runs: u32,
+    /// The segment ceiling, the cadence and the descriptors, on the submit path.
+    pub capacity: Option<SegmentCapacity>,
     pub receipts: ReceiptComparison,
     /// `counts.objects_new` was summed from the store's own receipts rather
     /// than multiplied out of the transaction count.
@@ -1075,6 +1206,7 @@ impl RunObservations {
             index: facts.index,
             configured_max_index_runs: facts.configured_max_index_runs,
             default_max_index_runs: facts.default_max_index_runs,
+            capacity: facts.capacity,
             receipts: facts.receipts,
             objects_new_counted: facts.objects_new_counted,
             uniqueness: facts.uniqueness,
@@ -2882,55 +3014,84 @@ pub fn assemble_bundle(
     // is what still has no home: the configured ceilings, the free-space
     // precheck's two figures, the signing core estimate, and the whole-run
     // index cost that sits alongside the packed one.
+    let mut configured_ceilings = vec![
+        // The `u32` from the `StoreOptions` the store was opened with,
+        // carried through the run rather than `ENGINE_MAX_INDEX_RUNS`
+        // written out a second time. It is the ceiling this workload
+        // genuinely reaches -- the fan-out trigger fires on it and the
+        // run seals against it, which is the steady state a P2 number
+        // has to be measured in.
+        (
+            "max_index_runs".into(),
+            jint(i128::from(inputs.observations.configured_max_index_runs)),
+        ),
+        (
+            "writer_group_transactions".into(),
+            J::Float(workload.max_writer_group_transactions as f64),
+        ),
+        (
+            "journal_preallocate_bytes".into(),
+            J::Float(DRIVE_PREALLOCATE_BYTES as f64),
+        ),
+        (
+            "free_space_required_bytes".into(),
+            J::Float(inputs.free_bytes_required as f64),
+        ),
+        (
+            "latency_p99_ceiling_micros".into(),
+            J::Float(STORAGE_PRIMITIVE_P99_CEILING_MICROS as f64),
+        ),
+    ];
+    let mut observed_peaks = vec![
+        (
+            "free_space_available_bytes".into(),
+            J::Float(inputs.free_bytes_available as f64),
+        ),
+        (
+            "ed25519_signing_cores".into(),
+            J::Float(inputs.signing_cores),
+        ),
+        (
+            "index_run_bytes_per_object".into(),
+            J::Float(inputs.index_run_bytes_per_object),
+        ),
+    ];
+    // The segment ceiling and what was measured against it, on the path that
+    // has an engine. Read back from the options the store opened with and
+    // from the reopened root, as `max_index_runs` is. The fixed checkpoint
+    // period appears only when a rehearsal used one, so its absence says the
+    // run took its cadence from the two store intervals beside it.
+    if let Some(capacity) = inputs.observations.capacity {
+        configured_ceilings.push((
+            "max_retained_segments".into(),
+            jint(i128::from(capacity.max_retained_segments)),
+        ));
+        configured_ceilings.push((
+            "checkpoint_interval_transactions".into(),
+            jint(i128::from(capacity.checkpoint_interval_transactions)),
+        ));
+        configured_ceilings.push((
+            "checkpoint_interval_bytes".into(),
+            jint(i128::from(capacity.checkpoint_interval_bytes)),
+        ));
+        if let Some(millis) = capacity.checkpoint_period_millis {
+            configured_ceilings.push((
+                "rehearsal_checkpoint_period_millis".into(),
+                jint(i128::from(millis)),
+            ));
+        }
+        configured_ceilings.push((
+            "open_file_limit".into(),
+            jint(i128::from(capacity.open_file_limit)),
+        ));
+        observed_peaks.push((
+            "retained_segments_per_shard".into(),
+            jint(i128::from(capacity.retained_segments_peak)),
+        ));
+    }
     let resources = J::Object(vec![
-        (
-            "configured_ceilings".into(),
-            J::Object(vec![
-                // The `u32` from the `StoreOptions` the store was opened with,
-                // carried through the run rather than `ENGINE_MAX_INDEX_RUNS`
-                // written out a second time. It is the ceiling this workload
-                // genuinely reaches -- the fan-out trigger fires on it and the
-                // run seals against it, which is the steady state a P2 number
-                // has to be measured in.
-                (
-                    "max_index_runs".into(),
-                    jint(i128::from(inputs.observations.configured_max_index_runs)),
-                ),
-                (
-                    "writer_group_transactions".into(),
-                    J::Float(workload.max_writer_group_transactions as f64),
-                ),
-                (
-                    "journal_preallocate_bytes".into(),
-                    J::Float(DRIVE_PREALLOCATE_BYTES as f64),
-                ),
-                (
-                    "free_space_required_bytes".into(),
-                    J::Float(inputs.free_bytes_required as f64),
-                ),
-                (
-                    "latency_p99_ceiling_micros".into(),
-                    J::Float(STORAGE_PRIMITIVE_P99_CEILING_MICROS as f64),
-                ),
-            ]),
-        ),
-        (
-            "observed_peaks".into(),
-            J::Object(vec![
-                (
-                    "free_space_available_bytes".into(),
-                    J::Float(inputs.free_bytes_available as f64),
-                ),
-                (
-                    "ed25519_signing_cores".into(),
-                    J::Float(inputs.signing_cores),
-                ),
-                (
-                    "index_run_bytes_per_object".into(),
-                    J::Float(inputs.index_run_bytes_per_object),
-                ),
-            ]),
-        ),
+        ("configured_ceilings".into(), J::Object(configured_ceilings)),
+        ("observed_peaks".into(), J::Object(observed_peaks)),
         (
             "time_series_digest".into(),
             jstr(inputs.histogram_digest.clone()),
@@ -2938,7 +3099,17 @@ pub fn assemble_bundle(
         ("cpu_percent".into(), J::Float(0.0)),
         ("storage_utilization_percent".into(), J::Float(0.0)),
         ("memory_current_bytes".into(), jint(0i128)),
-        ("open_fds".into(), jint(0i128)),
+        // Counted on the submit path when the measured window closed. The
+        // journal seam holds no store open and still writes zero.
+        (
+            "open_fds".into(),
+            jint(i128::from(
+                inputs
+                    .observations
+                    .capacity
+                    .map_or(0, |capacity| capacity.open_fds),
+            )),
+        ),
         ("compaction_debt_returned_low".into(), J::Bool(true)),
         ("no_growth_passed".into(), J::Bool(true)),
     ]);
@@ -3681,6 +3852,7 @@ fn run_skeleton(
             // `StoreOptions` rather than written as 64.
             configured_max_index_runs: levcs_store::StoreOptions::new(root).max_index_runs,
             default_max_index_runs: levcs_store::StoreOptions::new(root).max_index_runs,
+            capacity: None,
             receipts: ReceiptComparison::NoReceiptsInPath,
             objects_new_counted: false,
             // The identifiers in these acknowledgment records are fabricated by
@@ -3967,6 +4139,22 @@ fn sum_fences(engine: &levcs_store::StoreEngine, shard_count: u16) -> Result<(u6
     Ok((total, groups))
 }
 
+/// Bytes the store has written, summed over the shards, from the same
+/// counters and under the same refusal as [`sum_fences`].
+fn sum_bytes_written(engine: &levcs_store::StoreEngine, shard_count: u16) -> Result<u64, String> {
+    let mut total = 0u64;
+    for shard in 0..shard_count {
+        let counters = engine.durability_counters(shard).ok_or_else(|| {
+            format!(
+                "the store returned no durability counters for shard {shard} of \
+                 {shard_count}, so the bytes since the last checkpoint cannot be counted"
+            )
+        })?;
+        total += counters.bytes_written;
+    }
+    Ok(total)
+}
+
 /// Durability and signing work performed *before* the measured interval opened.
 ///
 /// Repositories are created through the same `StoreEngine::submit` path the
@@ -4133,7 +4321,8 @@ fn run_engine(
     target_rate: u64,
     shard_count: u16,
     submitters_per_shard: usize,
-    checkpoint_interval: Duration,
+    cadence: CheckpointCadence,
+    require_descriptor_headroom: bool,
 ) -> Result<EngineRun, String> {
     use levcs_store::segment::RootLayout;
     use levcs_store::transaction::StagedObject;
@@ -4190,6 +4379,19 @@ fn run_engine(
     let opened_with = build_options();
     let configured_max_index_runs = opened_with.max_index_runs;
     let default_max_index_runs = levcs_store::StoreOptions::new(root).max_index_runs;
+    let configured_max_retained_segments = opened_with.max_retained_segments;
+    let interval_transactions = opened_with.checkpoint_interval_transactions;
+    let interval_bytes = opened_with.checkpoint_interval_bytes;
+
+    // Every retained segment holds an open file and Phase 1 retires none, so
+    // a store can only reach its segment ceiling under a descriptor limit
+    // that has room for it. A measured run is refused here, before it spends
+    // its window, when the limit would bind first; a rehearsal records the
+    // limit and goes on, because it cannot retain enough to meet it.
+    let descriptor_limit = open_file_limit()?;
+    if require_descriptor_headroom {
+        descriptor_headroom(descriptor_limit, shard_count, &opened_with)?;
+    }
 
     // The store that is about to be measured is now **built by the entry point
     // a consumer calls**. It used to be seeded with `segment::initialize_root`,
@@ -4383,14 +4585,45 @@ fn run_engine(
             let checkpoint_failure = &checkpoint_failure;
             let gate = &gate;
             let producers = &producers;
+            let acknowledged = &acknowledged;
             scope.spawn(move || {
                 let _ticket = ProducerTicket(producers);
+                let fail = |error: String| {
+                    let mut slot = checkpoint_failure.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                };
+                // What both store intervals are measured from. The bytes are
+                // the store's own count of what it wrote, checkpoints and
+                // seals included.
+                let mark = || -> Result<CheckpointMark, String> {
+                    Ok(CheckpointMark {
+                        at: Instant::now(),
+                        acknowledged: acknowledged.load(Ordering::Relaxed),
+                        bytes_written: sum_bytes_written(engine, shard_count)?,
+                    })
+                };
+                let mut last = match mark() {
+                    Ok(mark) => mark,
+                    Err(error) => return fail(error),
+                };
                 // Polled rather than slept in one block, so the thread leaves
                 // promptly when the window closes instead of holding the scope
                 // open for a whole interval past it.
-                let mut next = Instant::now() + checkpoint_interval;
                 while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                    if Instant::now() < next {
+                    let now = match mark() {
+                        Ok(mark) => mark,
+                        Err(error) => return fail(error),
+                    };
+                    if !checkpoint_is_due(
+                        cadence,
+                        &last,
+                        &now,
+                        interval_transactions,
+                        interval_bytes,
+                    ) {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
@@ -4416,17 +4649,12 @@ fn run_engine(
                         // store in a state the bundle would have to describe,
                         // and continuing would report a rate for a run whose
                         // index maintenance stopped working partway.
-                        Err(error) => {
-                            let mut slot =
-                                checkpoint_failure.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(format!("{error:?}"));
-                            }
-                            stop.store(true, Ordering::Relaxed);
-                            return;
-                        }
+                        Err(error) => return fail(format!("{error:?}")),
                     }
-                    next = Instant::now() + checkpoint_interval;
+                    last = match mark() {
+                        Ok(mark) => mark,
+                        Err(error) => return fail(error),
+                    };
                 }
             });
         }
@@ -4907,6 +5135,10 @@ fn run_engine(
     signing.sort_unstable();
     let signing_p50 = percentile(&signing, 0.50) as f64;
 
+    // Counted here, with the store still open and before anything after the
+    // window runs: this is what the measured store held.
+    let open_fds = count_open_fds()?;
+
     // One last checkpoint, **after** the measured window has closed.
     //
     // A steady-state run is publishing deltas continuously and sealing them
@@ -4991,6 +5223,18 @@ fn run_engine(
     } else {
         probe_checkpointing(&reopened)?
     };
+    let capacity = SegmentCapacity {
+        max_retained_segments: configured_max_retained_segments,
+        retained_segments_peak: reopened.retained_segments().into_iter().max().unwrap_or(0),
+        checkpoint_interval_transactions: interval_transactions,
+        checkpoint_interval_bytes: interval_bytes,
+        checkpoint_period_millis: match cadence {
+            CheckpointCadence::StoreIntervals => None,
+            CheckpointCadence::Every(period) => Some(period.as_millis() as u64),
+        },
+        open_file_limit: descriptor_limit,
+        open_fds,
+    };
     // Read from the live engine, after the checkpoint probe, so it describes
     // the state the bundle is about — and before the handle is dropped, because
     // the reading only exists while the root is open.
@@ -5066,6 +5310,7 @@ fn run_engine(
             },
             configured_max_index_runs,
             default_max_index_runs,
+            capacity: Some(capacity),
             // The reconciliation loop above accepts any `Committed(_)` without
             // comparing the payload, and the `receipt_digest` written into
             // every `AckRecord` is `blake3(operation_id)`. Recorded here at the
@@ -5492,18 +5737,23 @@ store-bench <precheck|emit-skeleton|run> [flags]
   emit-skeleton   --root P --out P --allow-unsigned [--repo-root P]
                   [--seconds N] [--group-len N] [--skip-attribute-check]
                   [--path submit|drive] [--shards N] [--submitters-per-shard N]
-                  [--fail-ack-append-after N]
+                  [--checkpoint-interval-millis N] [--fail-ack-append-after N]
   run             --root P --out P --allow-unsigned [--repo-root P]
                   [--seconds N] [--warmup-seconds N] [--repetition N]
                   [--trim-settle-seconds N] [--group-len N] [--target-rate N]
                   [--path submit|drive] [--shards N] [--submitters-per-shard N]
-                  [--checkpoint-interval-millis N] [--skip-attribute-check]
+                  [--skip-attribute-check]
 
 A measured run omits --seconds and --warmup-seconds: they default to the frozen
 workload's measured and warmup lengths, so the campaign's shape comes from the
 workload file rather than from whatever the caller typed. --repetition and
 --trim-settle-seconds are recorded into the bundle by the driver that loops the
 repetitions and waits out the settle interval between them.
+
+--checkpoint-interval-millis N gives a rehearsal a fixed checkpoint period, one
+second by default. A measured run has no such flag: it checkpoints on the
+store's own intervals, and it is refused under a limit on open files that a
+store at its segment ceiling would meet first.
 
 --fail-ack-append-after N is fault injection, and a run that uses it emits no
 bundle by construction: the acknowledgment-journal group holding append N is
@@ -5696,12 +5946,28 @@ fn emit_bundle(
         },
     )?;
     let group_len = flags.number::<usize>("group-len", 16)?;
-    // How often the measured window takes a checkpoint. The default is short
-    // enough that even a brief run reaches one, because a run that silently
-    // never checkpointed is exactly the state scope §7 forbids a P2 number from
-    // having been obtained in.
-    let checkpoint_interval =
-        Duration::from_millis(flags.number::<u64>("checkpoint-interval-millis", 1_000)?);
+    // When the window takes a checkpoint. A measured run takes its cadence
+    // from the store's own two intervals and has no flag for it: a campaign
+    // that checkpointed once a second sealed a segment a second, and the
+    // number of segments a shard may retain is bounded (contract review
+    // 2026-12-24-A). A rehearsal keeps a fixed period, a second by default,
+    // short enough that even a brief one reaches a checkpoint, and the bundle
+    // records that it did.
+    let cadence = if skeleton {
+        CheckpointCadence::Every(Duration::from_millis(
+            flags.number::<u64>("checkpoint-interval-millis", 1_000)?,
+        ))
+    } else if flags.get("checkpoint-interval-millis").is_some() {
+        return Err(
+            "--checkpoint-interval-millis is a rehearsal's flag. A measured run checkpoints \
+             on the store's own intervals, checkpoint_interval_transactions and \
+             checkpoint_interval_bytes, so that its segment count is the one a campaign \
+             would have. Use emit-skeleton to rehearse with a fixed period."
+                .to_string(),
+        );
+    } else {
+        CheckpointCadence::StoreIntervals
+    };
     // The warmup default is the frozen workload's for a measured run and zero
     // for a skeleton rehearsal; either is overridable for short rehearsals.
     // It applies to the submit path — the drive skeleton has no measured
@@ -5775,7 +6041,10 @@ fn emit_bundle(
             target_rate,
             shards,
             submitters,
-            checkpoint_interval,
+            cadence,
+            // A measured run must be able to reach the segment ceiling
+            // without meeting the descriptor limit first.
+            !skeleton,
         )?
         .into()
     } else if path == "drive" {
@@ -7501,7 +7770,8 @@ sys.exit(1 if errors else 0)
             75_000,
             1,
             1,
-            Duration::from_millis(500),
+            CheckpointCadence::Every(Duration::from_millis(500)),
+            false,
         )
         .expect("an engine-driven run with a warmup");
 
@@ -7558,6 +7828,249 @@ sys.exit(1 if errors else 0)
         assert_eq!(adoption_faults([holed, clean].into_iter()).0, 2);
     }
 
+    /// The store's two intervals decide a measured run's checkpoints, and a
+    /// fixed period decides a rehearsal's. Neither reads the other's clock.
+    #[test]
+    fn a_checkpoint_is_due_on_the_stores_intervals_or_on_a_rehearsals_period() {
+        let start = Instant::now();
+        let since = CheckpointMark {
+            at: start,
+            acknowledged: 10,
+            bytes_written: 1_000,
+        };
+        let at = |millis: u64, acknowledged: u64, bytes_written: u64| CheckpointMark {
+            at: start + Duration::from_millis(millis),
+            acknowledged,
+            bytes_written,
+        };
+        let store = CheckpointCadence::StoreIntervals;
+        // Short of both intervals, however long ago the last checkpoint was.
+        assert!(!checkpoint_is_due(
+            store,
+            &since,
+            &at(3_600_000, 109, 1_999),
+            100,
+            1_000
+        ));
+        // Either interval alone is enough.
+        assert!(checkpoint_is_due(
+            store,
+            &since,
+            &at(0, 110, 1_000),
+            100,
+            1_000
+        ));
+        assert!(checkpoint_is_due(
+            store,
+            &since,
+            &at(0, 10, 2_000),
+            100,
+            1_000
+        ));
+
+        let every = CheckpointCadence::Every(Duration::from_millis(250));
+        // A period ignores how much was written.
+        assert!(!checkpoint_is_due(
+            every,
+            &since,
+            &at(249, 1_000_000, 1 << 40),
+            100,
+            1_000
+        ));
+        assert!(checkpoint_is_due(
+            every,
+            &since,
+            &at(250, 10, 1_000),
+            100,
+            1_000
+        ));
+    }
+
+    #[test]
+    fn the_open_file_limit_is_read_from_the_soft_column() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                      Max processes             127235               127235               processes \n\
+                      Max open files            1024                 524288               files     \n";
+        assert_eq!(parse_open_file_limit(limits), Some(1024));
+        assert_eq!(
+            parse_open_file_limit(
+                "Max open files            unlimited            unlimited            files"
+            ),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_open_file_limit("Max processes 1 1 processes\n"), None);
+    }
+
+    /// A shard at its segment ceiling pins that many descriptors, so the
+    /// figure a measured run is held to grows with the ceiling and the shards.
+    #[test]
+    fn the_descriptors_a_full_store_needs_cover_every_retained_segment() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let options = levcs_store::StoreOptions::new(directory.path());
+        let one = descriptors_a_full_store_needs(1, &options);
+        let four = descriptors_a_full_store_needs(4, &options);
+        assert!(one > u64::from(options.max_retained_segments));
+        assert!(four > 4 * u64::from(options.max_retained_segments));
+        assert!(four > one);
+    }
+
+    /// A measured run is refused when the descriptor limit would bind before
+    /// the segment ceiling does, and told the figure that would not.
+    #[test]
+    fn a_descriptor_limit_below_the_segment_ceiling_is_refused_by_name() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let options = levcs_store::StoreOptions::new(directory.path());
+        let needed = descriptors_a_full_store_needs(4, &options);
+        assert!(descriptor_headroom(needed, 4, &options).is_ok());
+        let error = descriptor_headroom(needed - 1, 4, &options)
+            .expect_err("one descriptor short of a full store is refused");
+        assert!(error.contains(&format!("ulimit -n {needed}")), "{error}");
+        assert!(
+            descriptor_headroom(1024, 1, &options).is_err(),
+            "the usual default limit is below one shard's ceiling"
+        );
+    }
+
+    /// The capacity a run observed reaches the bundle, under names the schema
+    /// admits, and a run without an engine writes none of it.
+    #[test]
+    fn the_bundle_carries_the_segment_ceiling_and_what_was_measured_against_it() {
+        let workload = load_frozen_workload(&repo_root().join("bench/workloads/small-commit.toml"))
+            .expect("workload");
+        let mut inputs = skeleton_inputs();
+        let without = build_bundle(&repo_root(), &workload, &inputs).expect("bundle");
+        assert!(!without.contains("max_retained_segments"), "{without}");
+        assert!(without.contains("\"open_fds\": 0"), "{without}");
+
+        inputs.observations.capacity = Some(SegmentCapacity {
+            max_retained_segments: 4096,
+            retained_segments_peak: 748,
+            checkpoint_interval_transactions: 1_000_000,
+            checkpoint_interval_bytes: 4 << 30,
+            checkpoint_period_millis: Some(10),
+            open_file_limit: 524_288,
+            open_fds: 771,
+        });
+        let bundle = build_bundle(&repo_root(), &workload, &inputs).expect("bundle");
+        for field in [
+            "\"max_retained_segments\": 4096",
+            "\"retained_segments_per_shard\": 748",
+            "\"checkpoint_interval_transactions\": 1000000",
+            "\"checkpoint_interval_bytes\": 4294967296",
+            "\"rehearsal_checkpoint_period_millis\": 10",
+            "\"open_file_limit\": 524288",
+            "\"open_fds\": 771",
+        ] {
+            assert!(bundle.contains(field), "{field} is missing from {bundle}");
+        }
+        let errors = schema_errors(&bundle);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+
+        // A run on the store's own intervals records no fixed period.
+        if let Some(capacity) = inputs.observations.capacity.as_mut() {
+            capacity.checkpoint_period_millis = None;
+        }
+        let bundle = build_bundle(&repo_root(), &workload, &inputs).expect("bundle");
+        assert!(
+            !bundle.contains("rehearsal_checkpoint_period_millis"),
+            "{bundle}"
+        );
+    }
+
+    /// The fixed checkpoint period is a rehearsal's. `run` refuses the flag
+    /// before it builds anything.
+    #[test]
+    fn a_measured_run_refuses_a_fixed_checkpoint_period() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("root");
+        let raw = [
+            "run",
+            "--repo-root",
+            &repo_root().display().to_string(),
+            "--root",
+            &root.display().to_string(),
+            "--out",
+            &directory.path().join("bundle.json").display().to_string(),
+            "--allow-unsigned",
+            "--skip-attribute-check",
+            "--checkpoint-interval-millis",
+            "10",
+        ]
+        .map(str::to_string);
+        let flags = Flags::parse(raw.into_iter()).expect("flags").1;
+        let error = dispatch("run", &flags).expect_err("the flag is refused on a measured run");
+        assert!(error.contains("rehearsal"), "{error}");
+        assert!(!root.exists(), "nothing is built before the refusal");
+    }
+
+    /// What the bundle says about segments comes from the run: the ceiling
+    /// from the options the store opened with, the count from the reopened
+    /// root, the descriptors from the process. A rehearsal's fixed period is
+    /// recorded; a run on the store's intervals records none and, here, is
+    /// too short to reach either.
+    #[test]
+    fn a_run_reports_its_segment_ceiling_its_cadence_and_its_descriptors() {
+        let run = |cadence: CheckpointCadence| {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let root = directory.path().join("root");
+            let ack = directory.path().join("ack-journal");
+            run_engine(
+                &root,
+                &ack,
+                AckJournalFault::None,
+                4,
+                Duration::ZERO,
+                1,
+                75_000,
+                1,
+                1,
+                cadence,
+                false,
+            )
+            .expect("an engine-driven run")
+        };
+        let defaults = levcs_store::StoreOptions::new("unused");
+
+        let rehearsal = run(CheckpointCadence::Every(Duration::from_millis(50)));
+        let capacity = rehearsal
+            .facts
+            .capacity
+            .expect("the submit path reports capacity");
+        assert_eq!(
+            capacity.max_retained_segments,
+            defaults.max_retained_segments
+        );
+        assert_eq!(capacity.checkpoint_period_millis, Some(50));
+        assert!(rehearsal.checkpoints_taken > 0);
+        assert!(
+            capacity.retained_segments_peak > rehearsal.checkpoints_taken,
+            "every checkpoint seals a segment and the reopen seals one more: {capacity:?}, \
+             {} checkpoint(s)",
+            rehearsal.checkpoints_taken
+        );
+        assert!(capacity.open_fds > 0);
+        assert!(capacity.open_fds <= capacity.open_file_limit);
+
+        let measured = run(CheckpointCadence::StoreIntervals);
+        let capacity = measured
+            .facts
+            .capacity
+            .expect("the submit path reports capacity");
+        assert_eq!(capacity.checkpoint_period_millis, None);
+        assert_eq!(
+            capacity.checkpoint_interval_transactions,
+            defaults.checkpoint_interval_transactions
+        );
+        assert_eq!(
+            capacity.checkpoint_interval_bytes,
+            defaults.checkpoint_interval_bytes
+        );
+        assert_eq!(
+            measured.checkpoints_taken, 0,
+            "a second of work reaches neither store interval"
+        );
+    }
+
     #[test]
     fn repository_creation_is_outside_the_fences_and_signatures_the_bundle_reports() {
         // The P1 defect: repositories are created *before* the measured
@@ -7586,7 +8099,8 @@ sys.exit(1 if errors else 0)
             75_000,
             2,
             1,
-            Duration::from_millis(500),
+            CheckpointCadence::Every(Duration::from_millis(500)),
+            false,
         )
         .expect("an engine-driven run");
 
@@ -7689,7 +8203,8 @@ sys.exit(1 if errors else 0)
             75_000,
             2,
             0,
-            Duration::from_secs(3_600),
+            CheckpointCadence::Every(Duration::from_secs(3_600)),
+            false,
         )
         .err()
         .expect("a run with no submitter measures nothing");
@@ -7706,7 +8221,8 @@ sys.exit(1 if errors else 0)
             75_000,
             0,
             1,
-            Duration::from_secs(3_600),
+            CheckpointCadence::Every(Duration::from_secs(3_600)),
+            false,
         )
         .err()
         .expect("no shard is no repository and no transaction");
@@ -8797,6 +9313,7 @@ sys.exit(1 if errors else 0)
                 // default cannot notice the default moving.
                 configured_max_index_runs: default_max_index_runs(),
                 default_max_index_runs: default_max_index_runs(),
+                capacity: None,
                 receipts: ReceiptComparison::NoReceiptsInPath,
                 objects_new_counted: false,
                 uniqueness: UniquenessCheck::NotPerformed,
@@ -8823,6 +9340,7 @@ sys.exit(1 if errors else 0)
                 },
                 configured_max_index_runs: RAISED_MAX_INDEX_RUNS_FOR_DERIVATION_TESTS,
                 default_max_index_runs: default_max_index_runs(),
+                capacity: None,
                 receipts: ReceiptComparison::AnyCommittedStatusAccepted,
                 objects_new_counted: true,
                 uniqueness: UniquenessCheck::GlobalAcrossAckRecords {

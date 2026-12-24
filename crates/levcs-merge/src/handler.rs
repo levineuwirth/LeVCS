@@ -7,6 +7,14 @@ use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 
+/// One conflict a handler could not resolve.
+///
+/// `base`, `ours` and `theirs` are byte ranges into the three inputs the
+/// handler was given: where the conflicting text stands in each. A side
+/// that deleted the text has an empty range at the place it was. A handler
+/// that cannot place a conflict (the structured formats, a plugin) gives
+/// `0..0` on all three, which a reader shows as no highlight. They are
+/// never positions in the merged output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictRegion {
     pub description: String,

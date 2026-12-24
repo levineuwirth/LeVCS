@@ -99,14 +99,47 @@ fn diff_to_patches(base_lines: &[String], other_lines: &[String]) -> Vec<Patch> 
     patches
 }
 
-/// Result of merging two patch lists.
+/// The byte offset at which each line starts, and one past the last line.
+fn line_offsets(lines: &[String]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    let mut at = 0usize;
+    offsets.push(at);
+    for line in lines {
+        at += line.len();
+        offsets.push(at);
+    }
+    offsets
+}
+
+/// What a group's patches add to a side's line count: lines put in, less
+/// the base lines they replace.
+fn line_shift(group: &[Patch]) -> isize {
+    group
+        .iter()
+        .map(|p| p.new_lines.len() as isize - (p.base_end - p.base_start) as isize)
+        .sum()
+}
+
+/// Result of merging two patch lists. `ours_lines` and `theirs_lines` are
+/// the sides the patches were taken from; they place each conflict in its
+/// own side.
 fn merge_patches(
     base_lines: &[String],
+    ours_lines: &[String],
+    theirs_lines: &[String],
     ours: Vec<Patch>,
     theirs: Vec<Patch>,
 ) -> (Vec<String>, Vec<ConflictRegion>) {
     let mut output: Vec<String> = Vec::new();
     let mut conflicts: Vec<ConflictRegion> = Vec::new();
+    let base_at = line_offsets(base_lines);
+    let ours_at = line_offsets(ours_lines);
+    let theirs_at = line_offsets(theirs_lines);
+    // How far each side's lines have moved against the base's, from the
+    // patches already passed. A group starts and ends outside every patch,
+    // so base line `n` there is line `n + shift` of that side.
+    let mut ours_shift = 0isize;
+    let mut theirs_shift = 0isize;
     let mut i = 0usize;
     let mut j = 0usize;
     let mut base_pos = 0usize;
@@ -156,6 +189,12 @@ fn merge_patches(
         }
 
         let resolved = resolve_group(base_pos, end, base_lines, &group_o, &group_t);
+        let ours_start = (base_pos as isize + ours_shift) as usize;
+        let theirs_start = (base_pos as isize + theirs_shift) as usize;
+        ours_shift += line_shift(&group_o);
+        theirs_shift += line_shift(&group_t);
+        let ours_end = (end as isize + ours_shift) as usize;
+        let theirs_end = (end as isize + theirs_shift) as usize;
         match resolved {
             Resolution::Applied(lines) => output.extend(lines),
             Resolution::Conflict {
@@ -163,25 +202,21 @@ fn merge_patches(
                 theirs_lines,
                 base_range,
             } => {
-                let ours_start = output.len();
                 output.extend(conflict_marker_ours());
                 output.extend(ours_lines.clone());
                 output.extend(conflict_marker_base());
-                let mid = output.len();
                 output.extend(base_lines[base_range.clone()].iter().cloned());
                 output.extend(conflict_marker_theirs());
-                let theirs_start = output.len();
                 output.extend(theirs_lines.clone());
                 output.extend(conflict_marker_end());
-                let end_idx = output.len();
                 conflicts.push(ConflictRegion {
                     description: format!(
                         "concurrent modifications to base lines {}..{}",
                         base_range.start, base_range.end
                     ),
-                    base: base_range.clone(),
-                    ours: ours_start..mid,
-                    theirs: theirs_start..end_idx,
+                    base: base_at[base_range.start]..base_at[base_range.end],
+                    ours: ours_at[ours_start]..ours_at[ours_end],
+                    theirs: theirs_at[theirs_start]..theirs_at[theirs_end],
                 });
             }
         }
@@ -277,7 +312,8 @@ pub fn three_way_merge_lines(
     }
     let p_ours = diff_to_patches(&base_lines, &ours_lines);
     let p_theirs = diff_to_patches(&base_lines, &theirs_lines);
-    let (merged_lines, conflicts) = merge_patches(&base_lines, p_ours, p_theirs);
+    let (merged_lines, conflicts) =
+        merge_patches(&base_lines, &ours_lines, &theirs_lines, p_ours, p_theirs);
     (merged_lines.concat(), conflicts)
 }
 
@@ -339,6 +375,65 @@ impl MergeHandler for TextualHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conflict's ranges are byte ranges into the three inputs: each one
+    /// slices its own side to exactly the lines in conflict. They used to
+    /// be line indices, the base's into the base and the other two into
+    /// the merged output with its markers, which the review pane, their
+    /// one reader, took for byte offsets into each side.
+    #[test]
+    fn conflict_ranges_slice_each_input_to_its_side_of_the_conflict() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nB\nc\n";
+        let theirs = "a\nX\nc\n";
+        let (_, regions) = three_way_merge_lines(base, ours, theirs);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(&base[regions[0].base.clone()], "b\n");
+        assert_eq!(&ours[regions[0].ours.clone()], "B\n");
+        assert_eq!(&theirs[regions[0].theirs.clone()], "X\n");
+    }
+
+    /// Earlier edits on one side move that side's offsets and no other's,
+    /// and sides of different lengths have ranges of different lengths.
+    #[test]
+    fn conflict_ranges_follow_each_sides_own_offsets() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        // Ours: two lines added at the top, 4 rewritten as two lines, 7 rewritten.
+        let ours = "zero\nhalf\n1\n2\n3\nfour\nand a bit\n5\n6\nseven\n8\n";
+        // Theirs: 2 deleted, 4 rewritten, 7 rewritten differently.
+        let theirs = "1\n3\nIV\n5\n6\nVII\n8\n";
+        let (merged, regions) = three_way_merge_lines(base, ours, theirs);
+        assert_eq!(regions.len(), 2, "{merged}");
+        assert_eq!(&base[regions[0].base.clone()], "4\n");
+        assert_eq!(&ours[regions[0].ours.clone()], "four\nand a bit\n");
+        assert_eq!(&theirs[regions[0].theirs.clone()], "IV\n");
+        assert_eq!(&base[regions[1].base.clone()], "7\n");
+        assert_eq!(&ours[regions[1].ours.clone()], "seven\n");
+        assert_eq!(&theirs[regions[1].theirs.clone()], "VII\n");
+        // What each range slices is what stands between the markers.
+        for (region, (o, t)) in regions
+            .iter()
+            .zip([("four\nand a bit\n", "IV\n"), ("seven\n", "VII\n")])
+        {
+            assert!(merged.contains(&format!("<<<<<<< ours\n{o}||||||| base\n")));
+            assert!(merged.contains(&format!("=======\n{t}>>>>>>> theirs\n")));
+            assert_eq!(&ours[region.ours.clone()], o);
+        }
+    }
+
+    /// A side that deleted the lines in conflict has an empty range, at the
+    /// place in that side where they were.
+    #[test]
+    fn a_conflict_with_a_deletion_has_an_empty_range_on_that_side() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nc\n";
+        let theirs = "a\nB\nc\n";
+        let (_, regions) = three_way_merge_lines(base, ours, theirs);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].ours, 2..2);
+        assert_eq!(&theirs[regions[0].theirs.clone()], "B\n");
+        assert_eq!(&base[regions[0].base.clone()], "b\n");
+    }
 
     #[test]
     fn no_changes() {

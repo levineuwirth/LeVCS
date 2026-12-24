@@ -573,15 +573,13 @@ pub fn resolve_manifest(
 
     match current {
         Some(pointer) => match load_generation(paths, pointer.generation, root_uuid, files) {
-            Ok(manifest) => {
-                return Ok(Some(ManifestSelection {
-                    manifest,
-                    generation: pointer.generation,
-                    path: paths.manifest(pointer.generation),
-                    source: ManifestSource::Current,
-                    rejected,
-                }))
-            }
+            Ok(manifest) => Ok(Some(ManifestSelection {
+                manifest,
+                generation: pointer.generation,
+                path: paths.manifest(pointer.generation),
+                source: ManifestSource::Current,
+                rejected,
+            })),
             Err(reason) => {
                 rejected.push((pointer.generation, reason.clone()));
                 // A valid pointer naming a missing or corrupt manifest gives
@@ -622,7 +620,7 @@ pub fn resolve_manifest(
                         Err(cause) => rejected.push((generation, cause)),
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
         },
         None => {
@@ -2879,7 +2877,7 @@ fn recovery_generations_for_journal(
     // is what conflated them: an index run's manifest moved a number the sealed
     // segment's identity was read from. Only a segment can collide with a
     // segment, and only a manifest with a manifest.
-    let maximum_manifest;
+
     let mut occupied_segments: BTreeSet<u64> = BTreeSet::new();
     let mut resumable = BTreeSet::new();
 
@@ -2892,7 +2890,7 @@ fn recovery_generations_for_journal(
             allowed: budget as u64,
         });
     }
-    maximum_manifest = manifests.into_iter().max().unwrap_or(0);
+    let maximum_manifest = manifests.into_iter().max().unwrap_or(0);
 
     for (dir, extension) in [(paths.segments(), "seg"), (paths.indexes(), "idx")] {
         let entries = match std::fs::read_dir(&dir) {

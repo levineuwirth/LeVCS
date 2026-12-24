@@ -1196,7 +1196,7 @@ mod tests {
                 "the truncation must land inside frame {victim}"
             );
             assert!(
-                prefix % one > 0 && prefix % one < one,
+                !prefix.is_multiple_of(one) && prefix % one < one,
                 "the victim must be genuinely partial, never absent and never whole"
             );
             assert!(

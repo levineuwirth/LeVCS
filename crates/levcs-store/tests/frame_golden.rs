@@ -51,7 +51,15 @@ fn serial() -> levcs_store::drive::faults::FaultSerial {
 /// configurations rather than being `cfg`-ed one by one, because a lock that
 /// exists in only one build is a lock the other build's new test will forget.
 #[cfg(not(feature = "failpoints"))]
-fn serial() {}
+fn serial() -> NoRegistry {
+    NoRegistry
+}
+
+/// What `serial` hands back when there is no registry: a token of its own
+/// type and not `()`, so `let _serial = serial();` binds a value in both
+/// builds.
+#[cfg(not(feature = "failpoints"))]
+struct NoRegistry;
 
 // ---------------------------------------------------------------------------
 // Golden corpus

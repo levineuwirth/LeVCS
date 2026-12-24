@@ -168,11 +168,11 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  # Gate: no clippy warning at default severity, in every crate but
-  # levcs-store, the Phase 1 storage spine, whose warnings are not yet
-  # fixed. The toolchain is pinned so
-  # that the lints a new release adds arrive in a commit that moves the pin,
-  # not in an unrelated pull request.
+  # Gate: no clippy warning at default severity, in any crate. levcs-store
+  # is checked again under each feature set scripts/check-phase1.sh builds,
+  # because most of its harness exists only under them. The toolchain is
+  # pinned so that the lints a new release adds arrive in a commit that moves
+  # the pin, not in an unrelated pull request.
   clippy:
     name: clippy
     runs-on: ubuntu-latest
@@ -183,4 +183,13 @@ jobs:
           toolchain: 1.99.0
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --exclude levcs-store --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: levcs-store, feature matrix
+        run: |
+          for features in \
+              store-privileged \
+              failpoints,store-internals,store-privileged \
+              bench-harness,store-internals,store-privileged; do
+            cargo clippy -p levcs-store --all-targets --locked \
+              --features "$features" -- -D warnings
+          done

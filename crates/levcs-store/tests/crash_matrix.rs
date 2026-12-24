@@ -42,7 +42,6 @@ mod support;
 
 use levcs_protocol::oracle::{RecoveredTailFact, RecoveryOutcome};
 use levcs_store::failpoints::{Failpoint, Wave};
-use levcs_store::options::StoreOptions;
 use levcs_store::types::StoreError;
 use levcs_store::StoreEngine;
 

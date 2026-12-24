@@ -1614,7 +1614,7 @@ fn detect_mount(path: &Path) -> Result<MountFacts, String> {
         let point = PathBuf::from(unescape(point));
         if target.starts_with(&point) {
             let depth = point.components().count();
-            if best.as_ref().map_or(true, |(best, _)| depth > *best) {
+            if best.as_ref().is_none_or(|(best, _)| depth > *best) {
                 best = Some((depth, unescape(kind)));
             }
         }
@@ -4311,6 +4311,11 @@ impl BoundaryGate {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per flag of the `run` and `emit-skeleton` commands, which is \
+              where each is read"
+)]
 fn run_engine(
     root: &Path,
     ack_path: &Path,
@@ -5446,6 +5451,10 @@ impl LatencyRecord {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "no caller on main; whether to keep it is the author's call (audit 2026-12-24)"
+    )]
     fn samples(&self) -> u64 {
         match self {
             Self::ClosedLoopMicros(values) => values.len() as u64,
@@ -5508,6 +5517,11 @@ struct MeasuredRun {
     /// Checkpoints completed inside the measured interval. The journal seam has
     /// no engine and therefore no checkpoint, so it is always zero there --
     /// which is why the drive path declares `unimplemented` rather than this.
+    #[allow(
+        dead_code,
+        reason = "set by both paths and read by nothing: `checkpointing` is derived from \
+                  the run's facts. Whether to keep it is the author's call (audit 2026-12-24)"
+    )]
     checkpoints_taken: u64,
     /// Commits per whole one-minute window, empty for a run shorter than a
     /// minute. Empty is what makes the §3 rule unevaluable rather than
@@ -7579,7 +7593,7 @@ sys.exit(1 if errors else 0)
         };
         let inputs = build_inputs();
 
-        let bundle = match build_bundle(&directory.path().to_path_buf(), &workload, &inputs) {
+        let bundle = match build_bundle(directory.path(), &workload, &inputs) {
             Ok(bundle) => bundle,
             Err(error) if refused_for_unreadable_host_fields(&error) => return,
             Err(error) => panic!("a complete fact set assembles: {error:?}"),
@@ -7656,7 +7670,7 @@ sys.exit(1 if errors else 0)
         // profile may not carry one.
         let mut unmeasured = build_inputs();
         unmeasured.nvme_temperature_celsius = None;
-        let error = build_bundle(&directory.path().to_path_buf(), &workload, &unmeasured)
+        let error = build_bundle(directory.path(), &workload, &unmeasured)
             .expect_err("a missing temperature measurement must refuse the named profile");
         assert!(
             error.contains("temperature_celsius"),

@@ -1375,13 +1375,7 @@ pub fn commit(args: CommitArgs) -> Result<()> {
     // commit a second merge; a stale index only makes `status` overstate.
     let mut problems = Vec::new();
     if merge_head_id.is_some() {
-        for name in MERGE_STATE {
-            match fs::remove_file(repo.levcs_dir.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => problems.push(format!("removing .levcs/{name}: {e}")),
-            }
-        }
+        problems.extend(remove_merge_state(&repo));
     }
     if let Err(e) = repo.write_index(&idx) {
         problems.push(format!("writing the index: {e}"));
@@ -2806,6 +2800,21 @@ impl std::error::Error for PublishedIncomplete {}
 
 const MERGE_STATE: [&str; 3] = ["MERGE_HEAD", "MERGE_BASE", "merge-record"];
 
+/// Remove the merge-state files, and say which could not be removed. One
+/// that is already absent is not a problem. MERGE_HEAD goes first: it is
+/// the one that turns the next commit into a merge commit.
+fn remove_merge_state(repo: &Repository) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in MERGE_STATE {
+        match fs::remove_file(repo.levcs_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => problems.push(format!("removing .levcs/{name}: {e}")),
+        }
+    }
+    problems
+}
+
 /// The commit MERGE_HEAD names, if HEAD already has it as a parent: the merge
 /// was committed, and the files left in `.levcs/` are stale.
 fn stale_merge_head(repo: &Repository) -> Result<Option<ObjectId>> {
@@ -2826,12 +2835,9 @@ fn stale_merge_head(repo: &Repository) -> Result<Option<ObjectId>> {
 /// cannot turn the next commit into a second merge. Call under the lock.
 fn clear_stale_merge_state(repo: &Repository) -> Result<()> {
     if let Some(theirs) = stale_merge_head(repo)? {
-        for name in MERGE_STATE {
-            match fs::remove_file(repo.levcs_dir.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("removing .levcs/{name}")),
-            }
+        let problems = remove_merge_state(repo);
+        if !problems.is_empty() {
+            bail!("{}", problems.join("; "));
         }
         eprintln!(
             "levcs: the merge with {theirs} is already committed in HEAD; \
@@ -2945,13 +2951,66 @@ fn merge_abort() -> Result<()> {
         .resolve_head()?
         .ok_or_else(|| anyhow!("no HEAD"))?;
     let head_commit = Commit::from_signed(&repo.read_signed(head_id)?)?;
+    // What the merge brought in, read before anything is undone. Abort is
+    // the way out of a merge, so a marker that cannot be read does not stop
+    // it: the files HEAD tracks are restored and the rest is left alone.
+    let theirs_files = fs::read_to_string(&merge_head_path)
+        .ok()
+        .and_then(|s| ObjectId::from_hex(s.trim()).ok())
+        .and_then(|id| repo.read_signed(id).ok())
+        .and_then(|signed| Commit::from_signed(&signed).ok())
+        .and_then(|theirs| repo.tree_files(theirs.tree, "").ok());
+
     repo.checkout_tree(head_commit.tree, &repo.workdir)?;
+
+    // `checkout_tree` writes HEAD's files and removes none, so a file the
+    // merge wrote where HEAD has nothing would outlive the abort as an
+    // untracked file. It is removed if it still holds what theirs has there;
+    // anything else at that path was edited since, or was never the merge's.
+    match theirs_files {
+        Some(theirs_files) => {
+            let head_paths: HashSet<String> = repo
+                .tree_files(head_commit.tree, "")?
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
+            let wt = levcs_core::worktree::open(&repo.workdir)?;
+            for file in theirs_files {
+                if head_paths.contains(&file.path) {
+                    continue;
+                }
+                let as_written = match wt.read(&file.path)? {
+                    Found::Missing => continue,
+                    Found::File { bytes, .. } => Blob::new(bytes).object_id() == file.blob,
+                    _ => false,
+                };
+                if as_written {
+                    wt.remove_file(&file.path)?;
+                } else {
+                    eprintln!(
+                        "left {}: it is not as the merge wrote it, and HEAD has no file there",
+                        file.path
+                    );
+                }
+            }
+        }
+        None => eprintln!(
+            "levcs: .levcs/MERGE_HEAD does not name a readable commit; files the merge \
+             added, if any, are left in the working tree"
+        ),
+    }
+
     let mut idx = Index::new();
     rebuild_index_from_tree(&repo, head_commit.tree, "", &mut idx)?;
     repo.write_index(&idx)?;
-    let _ = fs::remove_file(&merge_head_path);
-    let _ = fs::remove_file(repo.levcs_dir.join("MERGE_BASE"));
-    let _ = fs::remove_file(repo.levcs_dir.join("merge-record"));
+    let problems = remove_merge_state(&repo);
+    if !problems.is_empty() {
+        bail!(
+            "the working tree and index are restored to {head_id}, but merge state is \
+             left behind ({}); remove what is left by hand",
+            problems.join("; ")
+        );
+    }
     eprintln!("merge aborted; restored to {head_id}");
     Ok(())
 }

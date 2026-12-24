@@ -848,3 +848,64 @@ fn three_way_merge_keeps_and_merges_the_executable_bit() {
         "kept.sh in the commit"
     );
 }
+
+/// `merge --abort` says so when it cannot remove merge state. It used to
+/// ignore the failure and report success; a MERGE_HEAD left behind in
+/// silence turns the next commit into a merge commit over HEAD's own tree.
+#[test]
+fn merge_abort_reports_state_it_cannot_remove() {
+    let (work, xdg) = init_repo();
+    commit_file(&work, &xdg, "a.txt", "original\n", "base");
+    create_branch(&work, &xdg, "feat");
+    commit_file(&work, &xdg, "a.txt", "main version\n", "main edit");
+    switch(&work, &xdg, "feat");
+    commit_file(&work, &xdg, "a.txt", "feat version\n", "feat edit");
+    switch(&work, &xdg, "main");
+    let _ = run(&["merge", "feat"], &work, &xdg);
+    assert!(work.join(".levcs/MERGE_HEAD").exists());
+
+    // Something `remove_file` cannot remove stands where the record was.
+    let record = work.join(".levcs/merge-record");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let (code, _, e) = run(&["merge", "--abort"], &work, &xdg);
+    assert_ne!(
+        code, 0,
+        "abort reported success with state left behind: {e}"
+    );
+    assert!(e.contains("merge-record"), "the error names the file: {e}");
+    // What could be undone was: the tree is HEAD's, and the marker that
+    // would make the next commit a merge is gone.
+    assert_eq!(
+        std::fs::read_to_string(work.join("a.txt")).unwrap(),
+        "main version\n"
+    );
+    assert!(!work.join(".levcs/MERGE_HEAD").exists());
+}
+
+/// `merge --abort` takes back the files the merge brought in: one that
+/// only theirs has is removed again, as the working tree goes back to HEAD.
+#[test]
+fn merge_abort_removes_files_the_merge_added() {
+    let (work, xdg) = init_repo();
+    commit_file(&work, &xdg, "a.txt", "base\n", "base");
+    create_branch(&work, &xdg, "feat");
+    commit_file(&work, &xdg, "main.txt", "main\n", "main change");
+    switch(&work, &xdg, "feat");
+    commit_file(&work, &xdg, "b.txt", "theirs\n", "feat adds b");
+    switch(&work, &xdg, "main");
+    assert_eq!(run(&["merge", "feat"], &work, &xdg).0, 0);
+    assert!(work.join("b.txt").is_file());
+
+    let (code, _, e) = run(&["merge", "--abort"], &work, &xdg);
+    assert_eq!(code, 0, "abort: {e}");
+    assert!(
+        !work.join("b.txt").exists(),
+        "b.txt came from the merge and survived its abort"
+    );
+    assert!(work.join("main.txt").is_file());
+    let (code, status, _) = run(&["status"], &work, &xdg);
+    assert_eq!(code, 0);
+    assert!(!status.contains("b.txt"), "status after abort: {status}");
+}

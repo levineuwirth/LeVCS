@@ -56,11 +56,33 @@ impl RootLayout {
         self.root.join("shards")
     }
 
-    /// Shard directories are two-digit for the first hundred and widen after,
-    /// so a listing sorts in shard order for the common topologies.
     pub fn shard(&self, shard: u16) -> ShardPaths {
-        ShardPaths::new(self.shards_dir().join(format!("{shard:02}")))
+        ShardPaths::new(self.shards_dir().join(shard_directory_name(shard)))
     }
+
+    /// Where one shard's staging sessions live.
+    pub fn staging_shard(&self, shard: u16) -> PathBuf {
+        self.staging_dir().join(shard_directory_name(shard))
+    }
+}
+
+/// The name of a shard's directory, under `shards/` and under `staging/`.
+///
+/// Two digits for the first hundred and wider after, so a listing sorts in
+/// shard order for the common topologies. This and
+/// [`shard_of_directory_name`] are the only statements of that rule: a reader
+/// that held its own, and took a shard directory to be any name of exactly
+/// two characters, lost every staging session on shard 100 and above at the
+/// next open.
+pub fn shard_directory_name(shard: u16) -> String {
+    format!("{shard:02}")
+}
+
+/// The shard a directory name stands for, if [`shard_directory_name`] writes
+/// that name for some shard. `7`, `007` and `+7` are not shard directories.
+pub fn shard_of_directory_name(name: &str) -> Option<u16> {
+    let shard: u16 = name.parse().ok()?;
+    (shard_directory_name(shard) == name).then_some(shard)
 }
 
 /// One shard's directories and its `CURRENT` pointer.
@@ -1283,6 +1305,26 @@ impl SegmentCache {
 #[cfg(test)]
 mod root_lock_tests {
     use super::*;
+
+    /// The parser accepts exactly what the formatter writes, at every width.
+    #[test]
+    fn a_shard_directory_name_reads_back_as_its_shard() {
+        for shard in [0u16, 7, 9, 10, 99, 100, 255, 1023, u16::MAX] {
+            assert_eq!(
+                shard_of_directory_name(&shard_directory_name(shard)),
+                Some(shard)
+            );
+        }
+        assert_eq!(shard_directory_name(7), "07");
+        assert_eq!(shard_directory_name(100), "100");
+        for not_a_shard in ["7", "007", "0100", "+7", "7a", "", "65536"] {
+            assert_eq!(
+                shard_of_directory_name(not_a_shard),
+                None,
+                "{not_a_shard:?}"
+            );
+        }
+    }
 
     /// The exclusion defect a follow-through open at `LOCK` produced.
     ///

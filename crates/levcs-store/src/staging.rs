@@ -635,14 +635,6 @@ use crate::options::StoreOptions;
 use crate::recovery::RecoverySession;
 use crate::types::DurabilityCounters;
 
-/// Subdirectory of the store root holding every staging session (scope 3.1).
-///
-/// It is a sibling of `shards/`, not a child of one, and that placement is the
-/// structural half of deliverable 5: nothing a manifest, `CURRENT`, checkpoint,
-/// or index run can name lives under this path, so a staged artifact cannot
-/// enter committed state by being mistaken for a shard file.
-const STAGING_DIR: &str = "staging";
-
 const STAGING_ARTIFACT_MAGIC: [u8; 8] = *b"LVCSSTG\0";
 const STAGING_ARTIFACT_VERSION: u16 = 1;
 const STAGING_ARTIFACT_DIGEST_DOMAIN: &[u8] = b"levcs-staging-artifact/v1\0";
@@ -1320,7 +1312,12 @@ impl ProjectionStaging {
             }
         }
 
-        let staging_root = options.root.join(STAGING_DIR);
+        // A sibling of `shards/`, not a child of one, and that placement is
+        // the structural half of deliverable 5: nothing a manifest, `CURRENT`,
+        // checkpoint, or index run can name lives under this path, so a staged
+        // artifact cannot enter committed state by being mistaken for a shard
+        // file.
+        let staging_root = crate::segment::RootLayout::new(&options.root).staging_dir();
         if !staging_root.exists() {
             std::fs::create_dir_all(&staging_root)?;
             crate::sys::fsync_dir(&options.root, &durability)?;
@@ -1412,11 +1409,7 @@ impl ProjectionStaging {
         if !path.is_dir() {
             return None;
         }
-        let name = path.file_name()?.to_str()?;
-        if name.len() != 2 {
-            return None;
-        }
-        let index: u16 = name.parse().ok()?;
+        let index = crate::segment::shard_of_directory_name(path.file_name()?.to_str()?)?;
         (index < self.options.shard_count).then_some(index)
     }
 
@@ -2172,15 +2165,14 @@ impl ProjectionStaging {
 
     fn session_directory(&self, shard_index: u16, session_id: &[u8; 16]) -> PathBuf {
         self.staging_root
-            .join(format!("{shard_index:02}"))
+            .join(crate::segment::shard_directory_name(shard_index))
             .join(hex::encode(session_id))
     }
 
     fn shard_directory(&self, shard_index: u16) -> PathBuf {
-        self.options
-            .root
-            .join("shards")
-            .join(format!("{shard_index:02}"))
+        crate::segment::RootLayout::new(&self.options.root)
+            .shard(shard_index)
+            .dir
     }
 
     /// `<root>/staging` and the target shard must share an `st_dev`.
@@ -4927,6 +4919,56 @@ mod b3_tests {
         )
     }
 
+    /// A root with more than a hundred shards. Shard directories are two
+    /// digits wide for the first hundred and widen after; the reader of
+    /// `staging/` accepted only names of exactly two characters, so a session
+    /// on shard 100 or above was written durably and then not found by the
+    /// next open, which counted its directory as an unrecognized entry.
+    #[test]
+    fn a_session_on_a_three_digit_shard_survives_a_reopen() {
+        let directory = TempDir::new().unwrap();
+        let mut options = StoreOptions::new(directory.path());
+        options.shard_count = 256;
+        crate::segment::initialize_root(
+            &crate::segment::RootLayout::new(directory.path()),
+            options.shard_count,
+            [42; 16],
+            0,
+            &DurabilityCounters::default(),
+        )
+        .expect("root layout");
+        let lock = Arc::new(RecoverySession::open(directory.path()).expect("root lock"));
+
+        let destination = (0u8..=255)
+            .map(|byte| ObjectId([byte; 32]))
+            .find(|id| StoreOptions::shard_of(&NamespaceId::from(*id), options.shard_count) >= 100)
+            .expect("some repository maps to a shard of three digits");
+        let mut binding = binding([33; 16], HOUR_MICROS);
+        binding.session.destination_repo = destination;
+        let open = || {
+            ProjectionStaging::open(
+                Arc::clone(&lock),
+                options.clone(),
+                Arc::new(DurabilityCounters::default()),
+            )
+            .expect("staging opens")
+        };
+
+        drop(open().begin(binding, 0).expect("begin"));
+
+        let staging = open();
+        assert_eq!(
+            staging.counters().snapshot().unrecognized_entries,
+            0,
+            "the session's shard directory was not recognized"
+        );
+        assert_eq!(
+            describe_state(&staging, [33; 16]),
+            StagedSessionState::Open,
+            "a durable session is reconstructed"
+        );
+    }
+
     /// Deliverable 6 end to end, and the one test that had to exist first.
     ///
     /// It catches three things that are only visible together. The pin has to be
@@ -5066,10 +5108,8 @@ mod b3_tests {
         // Returned rather than discarded: `seal` requires `Open`, so it is the
         // only chance to observe the descriptor a later resolution must match.
         let install = session.seal(0).expect("seal");
-        let marker = directory
-            .path()
-            .join(STAGING_DIR)
-            .join(format!("{shard:02}"))
+        let marker = crate::segment::RootLayout::new(directory.path())
+            .staging_shard(shard)
             .join(hex::encode(session_id))
             .join(ADOPTION_NAME);
         (staging, session, marker, install)
@@ -6072,9 +6112,11 @@ mod b3_tests {
     fn cross_device_staging_is_refused_at_session_creation() {
         let directory = TempDir::new().unwrap();
         let (options, lock) = layout(&directory);
-        let staging_root = directory.path().join(STAGING_DIR);
+        let staging_root = crate::segment::RootLayout::new(directory.path()).staging_dir();
         let shard = StoreOptions::shard_of(&NamespaceId([7; 32]), options.shard_count);
-        let shard_directory = directory.path().join("shards").join(format!("{shard:02}"));
+        let shard_directory = crate::segment::RootLayout::new(directory.path())
+            .shard(shard)
+            .dir;
 
         let staging = ProjectionStaging::open_with_device_probe(
             Arc::clone(&lock),
@@ -6101,10 +6143,8 @@ mod b3_tests {
         assert_eq!(counters.reserved_bytes, 0);
         assert_eq!(counters.compaction_debt_reserved_bytes, 0);
         assert_eq!(counters.sessions_refused, 1);
-        assert!(!directory
-            .path()
-            .join(STAGING_DIR)
-            .join(format!("{shard:02}"))
+        assert!(!crate::segment::RootLayout::new(directory.path())
+            .staging_shard(shard)
             .exists());
     }
 

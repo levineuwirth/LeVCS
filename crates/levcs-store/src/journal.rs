@@ -853,12 +853,73 @@ pub struct QuarantinedTail {
     pub bytes: u64,
 }
 
+/// What a journal holds between a scan's stop offset and the end of its
+/// preallocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailContent {
+    /// Every byte is zero: nothing was written past the stop.
+    Zero,
+    /// Something is there.
+    Data,
+    /// The region could not be read to its end, so nothing vouches for it.
+    Unreadable,
+}
+
+/// Read everything past `stop_offset` and say what is there.
+///
+/// This is the question "is the tail clean", asked of the file. Recovery used
+/// to answer it from whether [`quarantine_tail`] wrote a record, and that
+/// function writes none in four cases of which only one is a clean tail: it
+/// looks at the first [`MAX_QUARANTINE_BYTES`] alone, gives up on a failed
+/// read, and never replaces a record an earlier attempt left. A journal with
+/// no adopted frame was then kept as the active tail with content still in
+/// it, and scope 3.8 step 6's discarded frame stayed where a later append
+/// could lead the scan to it.
+///
+/// The whole remaining preallocation is read, up to the first byte that is
+/// not zero; for a clean journal that is all of it. Recovery asks only of a
+/// journal with no frame, which is the one case where the answer decides
+/// whether the journal is kept.
+pub fn tail_content(file: &File, header: &JournalHeader, stop_offset: u64) -> TailContent {
+    let mut offset = stop_offset;
+    let mut bytes = vec![0u8; MAX_QUARANTINE_BYTES as usize];
+    while offset < header.preallocated_len {
+        let want = (header.preallocated_len - offset).min(bytes.len() as u64) as usize;
+        match sys::pread(file, offset, &mut bytes[..want]) {
+            Err(_) => return TailContent::Unreadable,
+            // The file ends before its preallocation does: nothing is there.
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes[..read].iter().any(|byte| *byte != 0) {
+                    return TailContent::Data;
+                }
+                offset += read as u64;
+            }
+        }
+    }
+    TailContent::Zero
+}
+
+/// The name [`quarantine_tail`] gives the record of a tail discarded at
+/// `stop_offset`.
+pub fn quarantine_record_path(
+    quarantine_dir: &Path,
+    header: &JournalHeader,
+    stop_offset: u64,
+) -> PathBuf {
+    quarantine_dir.join(format!(
+        "{}-{stop_offset}.tail",
+        hex::encode(header.journal_id)
+    ))
+}
+
 /// Copy the discarded tail into `quarantine/<journal_id>-<offset>.tail`
 /// (scope 3.8 step 7) and report the record that was written.
 ///
-/// `Ok(None)` means **no record exists**, and every path that returns it is a
-/// case where writing one would be wrong rather than a case where writing one
-/// failed:
+/// `Ok(None)` means **no record was written by this call**. It does not mean
+/// the tail is clean: [`tail_content`] answers that. Every path that returns
+/// it is a case where writing one would be wrong rather than a case where
+/// writing one failed:
 ///
 /// - the tail is empty or entirely zeros — the ordinary copy-on-write crash
 ///   leaves exactly that, and a quarantine file for every clean crash would
@@ -901,9 +962,8 @@ pub fn quarantine_tail(
     }
 
     sys::create_dir_all(quarantine_dir)?;
-    let stem = format!("{}-{stop_offset}", hex::encode(header.journal_id));
-    let path = quarantine_dir.join(format!("{stem}.tail"));
-    let tmp = quarantine_dir.join(format!("{stem}.tail.tmp"));
+    let path = quarantine_record_path(quarantine_dir, header, stop_offset);
+    let tmp = path.with_extension("tail.tmp");
     {
         let mut out = sys::create_truncated(&tmp)?;
         sys::write_vectored_all(&mut out, &[IoSlice::new(&bytes)], counters)?;

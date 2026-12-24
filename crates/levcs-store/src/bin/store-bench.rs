@@ -3897,12 +3897,16 @@ fn engine_evidence() -> levcs_protocol::v2::TransactionEvidenceV1 {
     }
 }
 
-/// Durability fences the store has performed, from the store's own counters.
+/// Durability fences the store has performed and the groups it has fenced,
+/// in that order, from the store's own counters.
 ///
 /// One reader for the baseline and for the total, so the two figures cannot
-/// come from two different notions of what a fence is.
-fn sum_fences(engine: &levcs_store::StoreEngine, shard_count: u16) -> Result<u64, String> {
+/// come from two different notions of what a fence is. Groups are read here
+/// too and are not the fences: a seal, a checkpoint and a rotation each fence
+/// through the same counter.
+fn sum_fences(engine: &levcs_store::StoreEngine, shard_count: u16) -> Result<(u64, u64), String> {
     let mut total = 0u64;
+    let mut groups = 0u64;
     for shard in 0..shard_count {
         // A shard whose counters cannot be read used to contribute zero, which
         // is the same defect class as the acknowledgment failure above: the
@@ -3919,8 +3923,9 @@ fn sum_fences(engine: &levcs_store::StoreEngine, shard_count: u16) -> Result<u64
             )
         })?;
         total += counters.fdatasync;
+        groups += counters.groups_fenced;
     }
-    Ok(total)
+    Ok((total, groups))
 }
 
 /// Durability and signing work performed *before* the measured interval opened.
@@ -3938,6 +3943,9 @@ pub struct SetupTraffic {
     /// `DurabilityCounters::fdatasync`, summed across shards, at the instant
     /// the last repository creation returned.
     pub fences: u64,
+    /// `DurabilityCounters::groups_fenced`, summed across shards, at the same
+    /// instant.
+    pub groups: u64,
     /// Signing samples the `MeasuringSigner` had recorded at the same instant.
     pub signings: u64,
 }
@@ -3959,8 +3967,9 @@ struct EngineRun {
     /// Fences performed **inside the measured interval**: the store's counter at
     /// the end, less its value at the instant repository creation completed.
     fences: u64,
-    /// Group publications, counted as fences: `journal::append_group_and_fence`
-    /// performs exactly one per group and A1's acceptance pins that.
+    /// Groups fenced inside the measured interval, from the store's own
+    /// `groups_fenced` counter. Fewer than `fences` whenever a seal, a
+    /// checkpoint or a rotation ran: those fence too, and are not groups.
     groups: u64,
     /// Checkpoints that completed inside the measured interval. Zero is a
     /// truthful answer for a run too short to reach the interval, and it is
@@ -4231,8 +4240,10 @@ fn run_engine(
     // `DurabilityCounters` and the signing count from the signer's own sample
     // vector, which is what makes the exclusion checkable against a counter
     // rather than against this comment.
+    let (setup_fences, setup_groups) = sum_fences(&engine, shard_count)?;
     let setup = SetupTraffic {
-        fences: sum_fences(&engine, shard_count)?,
+        fences: setup_fences,
+        groups: setup_groups,
         signings: signer
             .micros
             .lock()
@@ -4421,13 +4432,17 @@ fn run_engine(
                 // every pre-boundary cost is in the counters and no
                 // post-boundary work has begun.
                 let baseline = gate.open_measurement(|| -> Result<SetupTraffic, String> {
-                    let fences = sum_fences(engine, shard_count)?;
+                    let (fences, groups) = sum_fences(engine, shard_count)?;
                     let signings = signer
                         .micros
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .len() as u64;
-                    Ok(SetupTraffic { fences, signings })
+                    Ok(SetupTraffic {
+                        fences,
+                        groups,
+                        signings,
+                    })
                 });
                 match baseline {
                     Ok(baseline) => {
@@ -4772,7 +4787,7 @@ fn run_engine(
          acknowledgment(s) in {fences} group(s)"
     );
 
-    let total_fences = sum_fences(&engine, shard_count)?;
+    let (total_fences, total_groups) = sum_fences(&engine, shard_count)?;
 
     let latency_histogram = latency_histogram
         .into_inner()
@@ -4825,6 +4840,16 @@ fn run_engine(
              end of the measured interval and {} at its start. A counter that went \
              backwards cannot bound what the interval contained.",
                 window_start.fences
+            )
+        })?;
+    let groups = total_groups
+        .checked_sub(window_start.groups)
+        .ok_or_else(|| {
+            format!(
+                "refusing to measure: the fenced-group counter read {total_groups} at the end \
+                 of the measured interval and {} at its start. A counter that went backwards \
+                 cannot bound what the interval contained.",
+                window_start.groups
             )
         })?;
     let signings = total_signings
@@ -4995,7 +5020,7 @@ fn run_engine(
             index: IndexObservation::StoreRoot {
                 validated_runs: index_scan.validated_runs,
                 unvalidatable: index_scan.unvalidatable,
-                groups: fences,
+                groups,
                 // The reading the earlier `None` recorded the absence of.
                 // `IndexMaintenanceSnapshot` is taken from one captured
                 // committed root, so the backlog and the runs it is compared
@@ -5018,7 +5043,7 @@ fn run_engine(
             objects_new_counted: true,
             uniqueness,
         },
-        groups: fences,
+        groups,
         // Commits acknowledged inside the measured window. `acknowledged`
         // below stays the whole run's count — warmup included — because the
         // acknowledgment journal and its reconciliation cover every commit
@@ -7543,6 +7568,24 @@ sys.exit(1 if errors else 0)
             run.total_signings,
             run.signings
         );
+
+        // Groups are not fences. A checkpoint ran inside the window, and it
+        // fences the segment it seals, its checkpoint file and its manifest
+        // through the same counter; reporting fences as groups overstated the
+        // groups and understated commits per group by that much.
+        assert!(
+            run.checkpoints_taken > 0,
+            "no checkpoint ran inside the window, so nothing separates groups from fences"
+        );
+        assert!(
+            run.groups < run.fences,
+            "{} groups and {} fences in an interval that held {} checkpoint(s): maintenance \
+             fences are being counted as groups",
+            run.groups,
+            run.fences,
+            run.checkpoints_taken
+        );
+        assert!(run.groups > 0, "and the run did publish groups");
 
         // And the reported figures are exactly the totals less the baselines,
         // so the subtraction is the whole of the exclusion.

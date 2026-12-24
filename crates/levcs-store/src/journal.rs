@@ -589,6 +589,9 @@ impl Journal {
             );
             return Err(self.poison(cause));
         }
+        self.counters
+            .groups_fenced
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         fire(
             self,

@@ -2389,6 +2389,39 @@ impl Outcome {
 /// conditional the schema encodes.
 pub const STORAGE_PRIMITIVE_P99_CEILING_MICROS: u64 = 50_000;
 
+/// Section 3's window rule over the whole one-minute windows a run recorded.
+struct WindowRule {
+    /// Commits per second in each window.
+    rates: Vec<f64>,
+    /// The share of windows at or above the target rate.
+    meeting_target_percent: f64,
+    /// Windows below 90% of the target rate. One fails the rule outright.
+    below_floor_count: u64,
+}
+
+/// Both halves of the rule, each as what was observed.
+///
+/// The schema has a field for each. The percentage used to be set to zero
+/// when any window fell below the floor, to stand for the breach, while the
+/// count was written as a constant zero: a run with nineteen windows at
+/// target and one below the floor reported 0% and no breach, which is neither
+/// figure. `storage_primitive_outcome` now fails on the count itself.
+fn window_rule(window_commits: &[u64], target_rate: f64) -> WindowRule {
+    let rates: Vec<f64> = window_commits
+        .iter()
+        .map(|commits| *commits as f64 / 60.0)
+        .collect();
+    let meeting = rates.iter().filter(|r| **r >= target_rate).count();
+    let floor = target_rate * 0.90;
+    let below_floor_count = rates.iter().filter(|r| **r < floor).count() as u64;
+    let meeting_target_percent = (meeting as f64 / rates.len() as f64) * 100.0;
+    WindowRule {
+        rates,
+        meeting_target_percent,
+        below_floor_count,
+    }
+}
+
 /// Derive the outcome from what was measured, never from what was hoped.
 ///
 /// A ceiling miss is a `fail` even for a skeleton: a bundle that calls itself
@@ -5052,39 +5085,6 @@ fn run_engine(
             && records.len() as u64 == acknowledged,
         ack_journal_digest: digest_file(ack_path)?,
     })
-}
-
-/// Section 3's window rule over the whole one-minute windows a run recorded.
-struct WindowRule {
-    /// Commits per second in each window.
-    rates: Vec<f64>,
-    /// The share of windows at or above the target rate.
-    meeting_target_percent: f64,
-    /// Windows below 90% of the target rate. One fails the rule outright.
-    below_floor_count: u64,
-}
-
-/// Both halves of the rule, each as what was observed.
-///
-/// The schema has a field for each. The percentage used to be set to zero
-/// when any window fell below the floor, to stand for the breach, while the
-/// count was written as a constant zero: a run with nineteen windows at
-/// target and one below the floor reported 0% and no breach, which is neither
-/// figure. `storage_primitive_outcome` now fails on the count itself.
-fn window_rule(window_commits: &[u64], target_rate: f64) -> WindowRule {
-    let rates: Vec<f64> = window_commits
-        .iter()
-        .map(|commits| *commits as f64 / 60.0)
-        .collect();
-    let meeting = rates.iter().filter(|r| **r >= target_rate).count();
-    let floor = target_rate * 0.90;
-    let below_floor_count = rates.iter().filter(|r| **r < floor).count() as u64;
-    let meeting_target_percent = (meeting as f64 / rates.len() as f64) * 100.0;
-    WindowRule {
-        rates,
-        meeting_target_percent,
-        below_floor_count,
-    }
 }
 
 /// Every blob, tree, and commit identifier in every recovered acknowledgment

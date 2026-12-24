@@ -173,6 +173,13 @@ fn a_deep_tree_is_walked_on_a_small_stack() {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+    // A filter that matches no test also exits 0, so a rename of this test
+    // would otherwise leave it passing on nothing.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the child ran no test under this test's name: {stdout}"
+    );
 }
 
 /// A path longer than [`worktree::MAX_PATH_BYTES`] is refused: by a walk,
